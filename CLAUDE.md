@@ -14,10 +14,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 # Examples:
 # Individual SRT files per audio file
-./audio_auto.sh /path/to/audio/folder gpt-transcribe srt
+./audio_auto.sh /path/to/audio/folder gemini-transcribe-1 srt
 
 # Combined SRT with continuous timestamps
-./audio_auto.sh /path/to/audio/folder gpt-transcribe srt --combined
+./audio_auto.sh /path/to/audio/folder gemini-transcribe-1 srt --combined
 ```
 
 ### Virtual Environment Setup
@@ -38,25 +38,23 @@ GOOGLE_API_KEY=your_google_key
 ## Core Architecture
 
 ### Speech-to-Text Pipeline
-The system supports multiple STT backends with automatic fallback:
+The CLI and Streamlit support these hosted transcription services through
+`transcription.transcribe_file`:
 
-1. **OpenAI** (`gpt4o_transcribe.py`) - `gpt-transcribe`
-   - Best text accuracy; supports `keywords` term hints
-   - Returns no timestamps, so SRT timings are estimated
-   - Splits files over the 25MB API limit automatically
+- **OpenAI** uses `gpt-transcribe` for text. Each request accepts up to 25 MB.
+  The CLI requires Gemini for timestamped SRT.
+- **Gemini** uses `gemini-transcribe-1` for text and word-timed SRT. The API
+  supports up to 8 hours with word timestamps. Speaker diarization has a
+  separate 15-minute limit. See the [Gemini transcription guide](https://aistudio.google.com/docs/transcribe?generate-content=true).
 
-1b. **Gemini** - `gemini-3.5-transcribe`
-   - The only backend with real word timestamps AND speaker labels (up to 8)
-   - `custom_vocabulary` cannot be combined with either; the three are
-     mutually exclusive and the API returns 400
-   - 1 hour per request, 30 minutes once timestamps or diarization are on
+Other services in the primary app:
 
-2. **Whisper Integration** (`whisper_stt.py`)
+1. **Whisper Integration** (`whisper_stt.py`)
    - Local processing option
    - Multiple model sizes available
    - Fallback when API quotas are exceeded
 
-3. **ElevenLabs STT** (`elevenlabs_stt.py`)
+2. **ElevenLabs STT** (`elevenlabs_stt.py`)
    - Premium transcription service
    - Speaker diarization support
    - File size limitations (25MB, 8min for diarization)
@@ -75,7 +73,7 @@ python batch_audio_processor.py folder_path [model]
 ./audio_auto.sh [folder_path] [model] [format] [--combined]
 
 # Combined output examples:
-./audio_auto.sh /audio/folder gpt-transcribe srt --combined
+./audio_auto.sh /audio/folder gemini-transcribe-1 srt --combined
 ./audio_auto.sh /audio/folder gpt-transcribe markdown --combined
 ```
 
@@ -183,22 +181,14 @@ python -c "from openai import OpenAI; print([m.id for m in OpenAI().models.list(
 python -c "from google import genai; print([m.name for m in genai.Client().models.list()])"
 ```
 
-Transcription: pick by what you need, not by price — the two cost nearly the same.
-
-| | Text accuracy | Timestamps | Speaker labels |
-|---|---|---|---|
-| `gpt-transcribe` | best | estimated | no |
-| `gemini-3.5-transcribe` | middle | real, word-level | yes |
-
-`whisper-1` was removed: its Mandarin accuracy was the worst of the three and
-`gemini-3.5-transcribe` covers real timestamps better.
-
-Fallbacks: local Whisper (`whisper_stt.py`, a different thing from the retired
-`whisper-1` API model) on quota exhaustion, ElevenLabs for premium features.
+Use the current file transcription defaults in `model_config.py`. Credential
+selection follows the transcription provider. The research sessions can be
+started and inspected independently of speech-to-text API credentials. See
+the [academic research workflow](docs/research-workflow.md).
 
 ### Model gotchas
 
-- **All Gemini calls go through `google-genai`** via `gemini_client.GeminiTextModel`.
+- **Gemini uses `google-genai`**. Text generation uses `gemini_client.GeminiTextModel`; audio transcription uses the shared transcription adapter.
   The old `google.generativeai` package has ended support and is out of
   `requirements.txt`; do not reintroduce it.
 - **Gemini 3.x rejects `temperature` / `top_p` / `top_k`** with a 400.

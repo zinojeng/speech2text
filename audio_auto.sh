@@ -22,6 +22,19 @@ cd "$SCRIPT_DIR"
 TEMP_DIR="$SCRIPT_DIR/temp"
 mkdir -p "$TEMP_DIR"
 
+# 模型名稱以 model_config.py 為準，不在這裡寫死
+OPENAI_MODEL="gpt-transcribe"
+GEMINI_MODEL="gemini-transcribe-1"
+FINAL_RESULT=0
+
+load_model_names() {
+    local NAMES
+    if NAMES=$(python cli_transcribe.py models 2>/dev/null) && [ -n "$NAMES" ]; then
+        OPENAI_MODEL=$(echo "$NAMES" | sed -n '1p')
+        GEMINI_MODEL=$(echo "$NAMES" | sed -n '2p')
+    fi
+}
+
 # 顯示標題
 echo -e "${BLUE}===================================================${NC}"
 echo -e "${BLUE}       批次音訊處理自動化腳本 v1.0${NC}"
@@ -32,60 +45,31 @@ echo ""
 # 檢查必要檔案
 check_requirements() {
     echo -e "${BLUE}📋 檢查必要檔案...${NC}"
-    
+
     # 檢查 Python 腳本
-    if [ ! -f "batch_audio_processor.py" ]; then
-        echo -e "${RED}❌ 找不到 batch_audio_processor.py${NC}"
-        exit 1
-    fi
-    
-    # 檢查 .env 檔案
-    if [ ! -f ".env" ]; then
-        echo -e "${RED}❌ 找不到 .env 檔案${NC}"
-        echo -e "${YELLOW}💡 請先建立 .env 檔案並設定 API 金鑰${NC}"
-        exit 1
-    fi
-    
-    # 檢查 API 金鑰是否已設定
-    if ! grep -q "OPENAI_API_KEY=sk-" .env; then
-        echo -e "${RED}❌ 請在 .env 檔案中設定有效的 OPENAI_API_KEY${NC}"
-        exit 1
-    fi
-    
-    # 檢查 Google API Key - 改進版本，支援引號
-    echo -e "${BLUE}🔍 調試信息:${NC}"
-    echo -e "${BLUE}   當前目錄: $(pwd)${NC}"
-    echo -e "${BLUE}   .env 檔案存在: $(test -f .env && echo '是' || echo '否')${NC}"
-    echo -e "${BLUE}   .env 檔案內容 (Google):${NC}"
-    grep "GOOGLE_API_KEY" .env || echo "   未找到 GOOGLE_API_KEY"
-    echo ""
-    
-    GOOGLE_KEY_RAW=$(grep "GOOGLE_API_KEY=" .env | cut -d'=' -f2-)
-    # 移除前後的空格和引號
-    GOOGLE_KEY=$(echo "$GOOGLE_KEY_RAW" | sed 's/^[ \t]*//; s/[ \t]*$//; s/^["'\'']\|["'\'']$//g')
-    
-    echo -e "${BLUE}   原始值: '$GOOGLE_KEY_RAW'${NC}"
-    echo -e "${BLUE}   處理後: '$GOOGLE_KEY'${NC}"
-    echo -e "${BLUE}   長度: ${#GOOGLE_KEY}${NC}"
-    echo ""
-    
-    if [ -z "$GOOGLE_KEY" ] || [ "$GOOGLE_KEY" = "your_google_api_key_here" ]; then
-        echo -e "${RED}❌ 請在 .env 檔案中設定有效的 GOOGLE_API_KEY${NC}"
-        echo -e "${YELLOW}💡 請將 GOOGLE_API_KEY= 後面加上您的 Google Gemini API 金鑰${NC}"
-        echo -e "${YELLOW}💡 取得方式: https://aistudio.google.com/app/apikey${NC}"
-        echo -e "${YELLOW}💡 支援格式: GOOGLE_API_KEY=your_key 或 GOOGLE_API_KEY='your_key'${NC}"
-        echo ""
-        echo -e "${BLUE}📝 請手動編輯 .env 檔案，或按 Enter 繼續編輯:${NC}"
-        read -p "按 Enter 繼續..."
-        if command -v open > /dev/null; then
-            open .env
-        else
-            echo -e "${YELLOW}請手動打開 .env 檔案進行編輯${NC}"
+    for required in gpt4o_transcribe.py cli_transcribe.py; do
+        if [ ! -f "$required" ]; then
+            echo -e "${RED}❌ 找不到 $required${NC}" >&2
+            exit 1
+        fi
+    done
+
+    echo -e "${GREEN}✅ 所有必要檔案檢查通過${NC}"
+}
+
+# 檢查所選模型需要的 API 金鑰（只檢查該模型那一家，不顯示金鑰內容）
+check_api_key() {
+    echo -e "${BLUE}🔑 檢查 API 金鑰...${NC}"
+
+    if ! python cli_transcribe.py check-key "$MODEL"; then
+        echo -e "${YELLOW}💡 請在 .env 檔案或環境變數中設定上述金鑰${NC}" >&2
+        if [ "$PROVIDER" = "gemini" ]; then
+            echo -e "${YELLOW}💡 取得方式: https://aistudio.google.com/app/apikey${NC}" >&2
         fi
         exit 1
     fi
-    
-    echo -e "${GREEN}✅ 所有必要檔案檢查通過${NC}"
+
+    echo -e "${GREEN}✅ API 金鑰已設定${NC}"
 }
 
 # 檢查虛擬環境
@@ -98,11 +82,17 @@ check_virtual_env() {
     else
         echo -e "${YELLOW}⚠️  未偵測到虛擬環境${NC}"
         
-        # 檢查是否有 venv 資料夾
-        if [ -d "venv" ]; then
-            echo -e "${BLUE}🔧 嘗試啟動虛擬環境...${NC}"
-            source venv/bin/activate
-            if [ "$?" -eq 0 ]; then
+        # 檢查是否有虛擬環境資料夾（venv_app 是主要的應用程式環境）
+        VENV_DIR=""
+        if [ -d "venv_app" ]; then
+            VENV_DIR="venv_app"
+        elif [ -d "venv" ]; then
+            VENV_DIR="venv"
+        fi
+        if [ -n "$VENV_DIR" ]; then
+            echo -e "${BLUE}🔧 嘗試啟動虛擬環境 ($VENV_DIR)...${NC}"
+            source "$VENV_DIR/bin/activate"
+if [ "$?" -eq 0 ]; then
                 echo -e "${GREEN}✅ 虛擬環境啟動成功${NC}"
             else
                 echo -e "${RED}❌ 虛擬環境啟動失敗${NC}"
@@ -113,58 +103,37 @@ check_virtual_env() {
     fi
 }
 
-# 檢查依賴項目
+# 檢查依賴項目（只檢查所選模型那一家的 SDK）
 check_dependencies() {
     echo -e "${BLUE}📦 檢查依賴項目...${NC}"
-    
-    # 檢查 requirements.txt
+
+    if [ "$PROVIDER" = "gemini" ]; then
+        SDK_MODULE="google.genai"
+        SDK_PACKAGE="google-genai"
+    else
+        SDK_MODULE="openai"
+        SDK_PACKAGE="openai"
+    fi
+
+    echo -n "  - $SDK_MODULE: "
+    if python -c "import $SDK_MODULE" 2>/dev/null; then
+        echo -e "${GREEN}✅${NC}"
+        echo -e "${GREEN}✅ 所有依賴項目已就緒${NC}"
+        return 0
+    fi
+    echo -e "${RED}❌${NC}"
+
+    echo -e "${YELLOW}⚠️  缺少必要的依賴項目: $SDK_PACKAGE${NC}"
     if [ ! -f "requirements.txt" ]; then
-        echo -e "${RED}❌ 找不到 requirements.txt${NC}"
+        echo -e "${RED}❌ 找不到 requirements.txt，請手動安裝: pip install $SDK_PACKAGE${NC}" >&2
         exit 1
     fi
-    
-    # 檢查關鍵依賴
-    echo -e "${BLUE}🔍 檢查 Python 套件...${NC}"
-    
-    # 逐個檢查關鍵套件
-    missing_packages=()
-    
-    echo -n "  - openai: "
-    if python -c "import openai" 2>/dev/null; then
-        echo -e "${GREEN}✅${NC}"
+    echo -e "${BLUE}🔧 正在安裝依賴項目...${NC}"
+    if pip install -r requirements.txt; then
+        echo -e "${GREEN}✅ 依賴項目安裝成功${NC}"
     else
-        echo -e "${RED}❌${NC}"
-        missing_packages+=("openai")
-    fi
-    
-    echo -n "  - google.generativeai: "
-    if python -c "import google.generativeai" 2>/dev/null; then
-        echo -e "${GREEN}✅${NC}"
-    else
-        echo -e "${RED}❌${NC}"
-        missing_packages+=("google-generativeai")
-    fi
-    
-    echo -n "  - docx: "
-    if python -c "import docx" 2>/dev/null; then
-        echo -e "${GREEN}✅${NC}"
-    else
-        echo -e "${RED}❌${NC}"
-        missing_packages+=("python-docx")
-    fi
-    
-    if [ ${#missing_packages[@]} -gt 0 ]; then
-        echo -e "${YELLOW}⚠️  缺少必要的依賴項目: ${missing_packages[*]}${NC}"
-        echo -e "${BLUE}🔧 正在安裝依賴項目...${NC}"
-        pip install -r requirements.txt
-        if [ "$?" -eq 0 ]; then
-            echo -e "${GREEN}✅ 依賴項目安裝成功${NC}"
-        else
-            echo -e "${RED}❌ 依賴項目安裝失敗${NC}"
-            exit 1
-        fi
-    else
-        echo -e "${GREEN}✅ 所有依賴項目已就緒${NC}"
+        echo -e "${RED}❌ 依賴項目安裝失敗${NC}" >&2
+        exit 1
     fi
 }
 
@@ -174,9 +143,10 @@ show_usage() {
     echo "  ./audio_auto.sh [資料夾路徑] [模型] [輸出格式] [--combined]"
     echo ""
     echo -e "${BLUE}🤖 支援的轉錄模型:${NC}"
-    echo "  gpt-transcribe (預設，更經濟)"
-    echo "  gpt-transcribe (更高品質，較昂貴)"
-    echo ""
+    echo "  $OPENAI_MODEL (預設，文字準確度最好；不支援 srt)"
+    echo "  $GEMINI_MODEL (真實詞級時間戳；srt 請用這個)"
+    echo "  舊模型名稱會自動對應到現行模型"
+echo ""
     echo -e "${BLUE}📝 支援的輸出格式:${NC}"
     echo "  text (純文字 .txt)"
     echo "  markdown (Markdown .md)"
@@ -187,14 +157,14 @@ show_usage() {
     echo ""
     echo -e "${BLUE}💡 功能特色:${NC}"
     echo "  - 自動搜索多層目錄中的所有音訊檔案"
-    echo "  - 使用與 main_app.py 相同的轉錄方法"
-    echo "  - 支援多種輸出格式選擇"
+    echo "  - 依模型自動使用 OpenAI 或 Gemini"
+echo "  - 支援多種輸出格式選擇"
     echo "  - 轉錄結果保存在與原檔案相同目錄"
     echo "  - 支援合併輸出模式 (--combined)"
     echo ""
     echo -e "${BLUE}🔄 合併輸出模式:${NC}"
     echo "  --combined: 將所有轉錄結果合併為單一檔案"
-    echo "  - SRT 格式: 自動調整時間軸"
+    echo "  - SRT 格式: 時間軸與編號接續成一份標準 SRT（不含檔名標題）"
     echo "  - 其他格式: 添加檔案標題分隔"
     echo ""
 }
@@ -223,28 +193,41 @@ get_folder_path() {
 # 取得轉錄模型
 get_transcribe_model() {
     if [ "$1" != "" ]; then
-        MODEL="$1"
-        if [ "$MODEL" != "gpt-transcribe" ] && [ "$MODEL" != "gemini-3.5-transcribe" ]; then
-            echo -e "${YELLOW}⚠️  無效的模型名稱，使用預設模型: gpt-transcribe${NC}"
-            MODEL="gpt-transcribe"
+        # 接受現行模型與舊名稱；舊名稱會升級成現行模型
+        if ! MODEL=$(python cli_transcribe.py resolve "$1"); then
+            echo -e "${RED}❌ 無效的模型名稱: $1${NC}" >&2
+            echo -e "${YELLOW}💡 可用模型: $OPENAI_MODEL, $GEMINI_MODEL${NC}" >&2
+            exit 1
+        fi
+        if [ "$MODEL" != "$1" ]; then
+            echo -e "${YELLOW}ℹ️  模型 $1 已改用 $MODEL${NC}"
         fi
     else
         echo -e "${BLUE}🤖 選擇轉錄模型:${NC}"
-        echo "  1) gpt-transcribe (預設，文字準確度最好)"
-        echo "  2) gemini-3.5-transcribe (真實詞級時間戳＋講者標記)"
+        echo "  1) $OPENAI_MODEL (預設，文字準確度最好)"
+        echo "  2) $GEMINI_MODEL (真實詞級時間戳，可輸出 srt)"
         read -p "請選擇 (1-2，預設為1): " choice
-        
+
         case $choice in
             2)
-                MODEL="gemini-3.5-transcribe"
+                MODEL="$GEMINI_MODEL"
                 ;;
             *)
-                MODEL="gpt-transcribe"
+                MODEL="$OPENAI_MODEL"
                 ;;
         esac
     fi
-    
-    echo -e "${GREEN}✅ 使用模型: $MODEL${NC}"
+
+    PROVIDER=$(python cli_transcribe.py provider "$MODEL")
+    echo -e "${GREEN}✅ 使用模型: $MODEL ($PROVIDER)${NC}"
+}
+
+# 確認所選模型給得出所選格式（SRT 需要真實時間戳）
+check_format_support() {
+    if ! python cli_transcribe.py check-format "$MODEL" "$OUTPUT_FORMAT"; then
+        echo -e "${RED}❌ 模型 $MODEL 無法輸出 $OUTPUT_FORMAT 格式${NC}" >&2
+        exit 1
+    fi
 }
 
 # 取得輸出格式
@@ -346,11 +329,12 @@ run_processing() {
     # 找到所有音訊檔案
     echo -e "${BLUE}🔍 搜索音訊檔案...${NC}"
     
+    # 依檔名排序（find 的順序不固定，合併輸出的先後必須可預期）
     # 使用 while 迴圈正確處理包含空格的檔案名稱（排除 ._ 開頭的隱藏檔案，只處理純音訊格式）
     AUDIO_FILES=()
     while IFS= read -r -d '' file; do
         AUDIO_FILES+=("$file")
-    done < <(find "$FOLDER_PATH" -type f \( -name "*.mp3" -o -name "*.wav" -o -name "*.m4a" -o -name "*.aac" -o -name "*.flac" -o -name "*.ogg" -o -name "*.wma" \) ! -name "._*" -print0)
+    done < <(find "$FOLDER_PATH" -type f \( -name "*.mp3" -o -name "*.wav" -o -name "*.m4a" -o -name "*.aac" -o -name "*.flac" -o -name "*.ogg" -o -name "*.wma" \) ! -name "._*" -print0 | LC_ALL=C sort -z)
     
     TOTAL_FILES=${#AUDIO_FILES[@]}
     
@@ -398,17 +382,16 @@ run_individual_processing() {
         BASE_NAME=$(basename "$AUDIO_FILE" | sed 's/\.[^.]*$//')
         OUTPUT_FILE="$DIR_PATH/$BASE_NAME$OUTPUT_EXT"
         
-        # 執行轉錄
-        if python gpt4o_transcribe.py "$AUDIO_FILE" --model "$MODEL" --format "$OUTPUT_FORMAT" > "$OUTPUT_FILE" 2>&1; then
+        # 執行轉錄：結果由 --output 寫入檔案（失敗時不會留下檔案），
+        # 進度與錯誤訊息走 stderr 直接顯示，不會混進輸出檔
+        if python gpt4o_transcribe.py "$AUDIO_FILE" --model "$MODEL" --format "$OUTPUT_FORMAT" --output "$OUTPUT_FILE"; then
             echo -e "${GREEN}✅ 成功: $OUTPUT_FILE${NC}"
             SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
         else
-            echo -e "${RED}❌ 失敗: $(basename "$AUDIO_FILE")${NC}"
+            echo -e "${RED}❌ 失敗: $(basename "$AUDIO_FILE")${NC}" >&2
             FAILED_COUNT=$((FAILED_COUNT + 1))
-            # 如果失敗，刪除可能生成的空檔案
-            [ -f "$OUTPUT_FILE" ] && rm "$OUTPUT_FILE"
         fi
-        
+
         # 顯示進度
         PROGRESS=$((FILE_NUM * 100 / TOTAL_FILES))
         echo -e "${BLUE}📊 進度: $PROGRESS% ($FILE_NUM/$TOTAL_FILES)${NC}"
@@ -427,19 +410,20 @@ run_individual_processing() {
 run_combined_processing() {
     echo -e "${BLUE}🔄 合併模式: 正在處理所有檔案...${NC}"
     
-    # 建立合併輸出檔案
-    COMBINED_OUTPUT="$FOLDER_PATH/combined_transcription$OUTPUT_EXT"
-    
-    # 建立 temp 資料夾在專案根目錄
-    TEMP_DIR="$SCRIPT_DIR/temp"
-    mkdir -p "$TEMP_DIR"
-    echo -e "${BLUE}📁 臨時檔案資料夾: $TEMP_DIR${NC}"
-    
+    # 每次執行獨立寫入，完成後再發布到目標目錄。
+    TEMP_DIR=$(mktemp -d "$FOLDER_PATH/.speech2text.XXXXXXXX")
+    trap 'rm -rf -- "$TEMP_DIR"' EXIT
+    COMBINED_OUTPUT="$TEMP_DIR/combined$OUTPUT_EXT"
+
     # 處理每個檔案
     SUCCESS_COUNT=0
     FAILED_COUNT=0
-    CURRENT_TIMESTAMP=0
-    
+    CURRENT_TIMESTAMP=0   # 目前累計的時間偏移（毫秒）
+    SRT_INDEX=1           # 下一則字幕的序號
+
+    # 重新產生合併檔，不沿用上一次執行留下的內容
+    : > "$COMBINED_OUTPUT"
+
     # 初始化合併檔案
     if [ "$OUTPUT_FORMAT" = "markdown" ]; then
         echo "# 合併轉錄結果" > "$COMBINED_OUTPUT"
@@ -464,7 +448,8 @@ run_combined_processing() {
         TEMP_FILE="$TEMP_DIR/temp_$i$OUTPUT_EXT"
         
         # 執行轉錄
-        if python gpt4o_transcribe.py "$AUDIO_FILE" --model "$MODEL" --format "$OUTPUT_FORMAT" > "$TEMP_FILE" 2>&1; then
+        rm -f "$TEMP_FILE"
+        if python gpt4o_transcribe.py "$AUDIO_FILE" --model "$MODEL" --format "$OUTPUT_FORMAT" --output "$TEMP_FILE"; then
             echo -e "${GREEN}✅ 成功: $(basename "$AUDIO_FILE")${NC}"
             SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
             
@@ -475,83 +460,76 @@ run_combined_processing() {
                 add_text_to_combined "$TEMP_FILE" "$AUDIO_FILE"
             fi
         else
-            echo -e "${RED}❌ 失敗: $(basename "$AUDIO_FILE")${NC}"
+            echo -e "${RED}❌ 失敗: $(basename "$AUDIO_FILE")${NC}" >&2
             FAILED_COUNT=$((FAILED_COUNT + 1))
+            # SRT：失敗的檔案沒有字幕，但後面檔案的時間軸仍要往後推
+            if [ "$OUTPUT_FORMAT" = "srt" ]; then
+                advance_srt_offset "$AUDIO_FILE" ""
+            fi
         fi
-        
+
         # 顯示進度
         PROGRESS=$((FILE_NUM * 100 / TOTAL_FILES))
         echo -e "${BLUE}📊 進度: $PROGRESS% ($FILE_NUM/$TOTAL_FILES)${NC}"
         echo ""
-        
+
         # 避免 API 限制，加入延遲
         if [ $FILE_NUM -lt $TOTAL_FILES ]; then
             sleep 2
         fi
     done
-    
-    # 清理暫存檔案（只刪除檔案，保留資料夾）
-    rm -f "$TEMP_DIR"/*.txt "$TEMP_DIR"/*.md "$TEMP_DIR"/*.srt 2>/dev/null
-    echo -e "${BLUE}🗑️  已清理臨時檔案${NC}"
-    
-    show_final_results
-    
-    if [ $SUCCESS_COUNT -gt 0 ]; then
+
+    if [ "$SUCCESS_COUNT" -gt 0 ]; then
+        local target="$FOLDER_PATH/combined_transcription$OUTPUT_EXT"
+        if [ "$FAILED_COUNT" -gt 0 ]; then
+            target="$FOLDER_PATH/combined_transcription.partial$OUTPUT_EXT"
+        fi
+        mv -- "$COMBINED_OUTPUT" "$target"
+        COMBINED_OUTPUT="$target"
         echo -e "${GREEN}📄 合併檔案: $COMBINED_OUTPUT${NC}"
     fi
+    show_final_results
+}
+
+# 把時間偏移往後推一個音訊檔的長度
+# $1: 音訊檔  $2: 該檔的 SRT（取不到音訊長度時用最後一則字幕的結束時間）
+advance_srt_offset() {
+    local AUDIO_FILE="$1"
+    local SRT_FILE="$2"
+    local DURATION_MS=""
+
+    DURATION_MS=$(python cli_transcribe.py duration-ms "$AUDIO_FILE" 2>/dev/null) || DURATION_MS=""
+    if [ -z "$DURATION_MS" ] && [ -n "$SRT_FILE" ] && [ -f "$SRT_FILE" ]; then
+        DURATION_MS=$(python cli_transcribe.py srt-end-ms < "$SRT_FILE" 2>/dev/null) || DURATION_MS=""
+    fi
+    if [ -z "$DURATION_MS" ]; then
+        echo -e "${YELLOW}⚠️  無法取得 $(basename "$AUDIO_FILE") 的長度，後續字幕時間軸可能不準${NC}" >&2
+        DURATION_MS=0
+    fi
+    CURRENT_TIMESTAMP=$((CURRENT_TIMESTAMP + DURATION_MS))
 }
 
 # 添加 SRT 內容到合併檔案
 add_srt_to_combined() {
     local TEMP_FILE="$1"
     local AUDIO_FILE="$2"
-    
+    local CUE_COUNT=0
+
     if [ -f "$TEMP_FILE" ] && [ -s "$TEMP_FILE" ]; then
-        # 添加檔案標題註解
-        echo "" >> "$COMBINED_OUTPUT"
-        echo "# 檔案: $(basename "$AUDIO_FILE")" >> "$COMBINED_OUTPUT"
-        echo "" >> "$COMBINED_OUTPUT"
-        
-        # 處理 SRT 內容並調整時間戳
-        while IFS= read -r line; do
-            if [[ "$line" =~ ^[0-9]+$ ]]; then
-                # 字幕序號，需要累加
-                echo $((line + CURRENT_TIMESTAMP / 1000)) >> "$COMBINED_OUTPUT"
-            elif [[ "$line" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}\ --\>\ [0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3}$ ]]; then
-                # 時間戳行，需要調整
-                START_TIME=$(echo "$line" | cut -d' ' -f1)
-                END_TIME=$(echo "$line" | cut -d' ' -f3)
-                
-                # 轉換時間戳為毫秒並加上偏移
-                START_MS=$(time_to_ms "$START_TIME")
-                END_MS=$(time_to_ms "$END_TIME")
-                
-                NEW_START_MS=$((START_MS + CURRENT_TIMESTAMP))
-                NEW_END_MS=$((END_MS + CURRENT_TIMESTAMP))
-                
-                NEW_START=$(ms_to_time "$NEW_START_MS")
-                NEW_END=$(ms_to_time "$NEW_END_MS")
-                
-                echo "$NEW_START --> $NEW_END" >> "$COMBINED_OUTPUT"
-            else
-                # 普通文字行
-                echo "$line" >> "$COMBINED_OUTPUT"
-            fi
-        done < "$TEMP_FILE"
-        
-        # 取得音訊檔案長度並更新時間戳偏移
-        AUDIO_DURATION=$(python -c "
-import subprocess
-import sys
-try:
-    result = subprocess.run(['ffprobe', '-v', 'quiet', '-show_entries', 'format=duration', '-of', 'csv=p=0', '$AUDIO_FILE'], capture_output=True, text=True)
-    duration = float(result.stdout.strip()) * 1000  # 轉換為毫秒
-    print(int(duration))
-except:
-    print(300000)  # 預設 5 分鐘
-")
-        CURRENT_TIMESTAMP=$((CURRENT_TIMESTAMP + AUDIO_DURATION))
+        # 合併的 SRT 必須是標準格式：從第 1 則開始，只有「編號＋時間＋字幕」，
+        # 不加檔名註解、檔頭或任何說明文字。字幕之間以一個空行分隔
+        if [ -s "$COMBINED_OUTPUT" ]; then
+            echo "" >> "$COMBINED_OUTPUT"
+        fi
+
+        # 平移時間軸並接續編號
+        python cli_transcribe.py shift-srt --offset-ms "$CURRENT_TIMESTAMP" --start-index "$SRT_INDEX" < "$TEMP_FILE" >> "$COMBINED_OUTPUT"
+
+        CUE_COUNT=$(grep -c -- '-->' "$TEMP_FILE" || true)
+        SRT_INDEX=$((SRT_INDEX + CUE_COUNT))
     fi
+
+    advance_srt_offset "$AUDIO_FILE" "$TEMP_FILE"
 }
 
 # 添加文字內容到合併檔案
@@ -578,35 +556,14 @@ add_text_to_combined() {
     fi
 }
 
-# 時間戳轉換函數
-time_to_ms() {
-    local time_str="$1"
-    local hours=$(echo "$time_str" | cut -d: -f1)
-    local minutes=$(echo "$time_str" | cut -d: -f2)
-    local seconds_ms=$(echo "$time_str" | cut -d: -f3)
-    local seconds=$(echo "$seconds_ms" | cut -d, -f1)
-    local milliseconds=$(echo "$seconds_ms" | cut -d, -f2)
-    
-    echo $(( (hours * 3600 + minutes * 60 + seconds) * 1000 + milliseconds ))
-}
-
-ms_to_time() {
-    local ms="$1"
-    local hours=$((ms / 3600000))
-    local minutes=$(((ms % 3600000) / 60000))
-    local seconds=$(((ms % 60000) / 1000))
-    local milliseconds=$((ms % 1000))
-    
-    printf "%02d:%02d:%02d,%03d" "$hours" "$minutes" "$seconds" "$milliseconds"
-}
-
 # 顯示最終結果
 show_final_results() {
     RESULT=0
     if [ $FAILED_COUNT -gt 0 ]; then
         RESULT=1
     fi
-    
+    FINAL_RESULT=$RESULT
+
     # 記錄結束時間
     END_TIME=$(date +%s)
     DURATION=$((END_TIME - START_TIME))
@@ -626,8 +583,8 @@ show_final_results() {
         echo -e "${YELLOW}⚠️  批次處理完成，但有部分失敗${NC}"
         echo -e "${BLUE}⏱️  總耗時: ${DURATION} 秒${NC}"
         echo -e "${GREEN}📊 成功處理: $SUCCESS_COUNT 個檔案${NC}"
-        echo -e "${RED}📊 處理失敗: $FAILED_COUNT 個檔案${NC}"
-        echo -e "${BLUE}💡 建議檢查 API 配額或網路連接${NC}"
+        echo -e "${RED}📊 處理失敗: $FAILED_COUNT 個檔案${NC}" >&2
+        echo -e "${BLUE}💡 建議檢查上方的錯誤訊息、API 配額或網路連接${NC}"
     fi
 }
 
@@ -635,31 +592,49 @@ show_final_results() {
 main() {
     # 檢查參數
     if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+        load_model_names
         show_usage
         exit 0
     fi
-    
+
+    # 位置參數（資料夾、模型、格式）與 --combined 可以任意順序
+    POSITIONAL=()
+    for arg in "$@"; do
+        case "$arg" in
+            --combined) ;;
+            *) POSITIONAL+=("$arg") ;;
+        esac
+    done
+
     # 執行檢查
     check_requirements
     check_virtual_env
-    check_dependencies
-    
+    load_model_names
+
     echo ""
-    
+
     # 取得資料夾路徑、模型和輸出格式
-    get_folder_path "$1"
-    get_transcribe_model "$2"
-    get_output_format "$3"
+    get_folder_path "${POSITIONAL[0]:-}"
+    get_transcribe_model "${POSITIONAL[1]:-}"
+    get_output_format "${POSITIONAL[1]:-}" "${POSITIONAL[2]:-}"
     check_combined_mode "$@"
-    
+
+    # 依所選模型檢查格式、金鑰與 SDK
+    check_format_support
+    check_api_key
+    check_dependencies
+
     # 預覽檔案
     preview_files
-    
+
     # 確認執行
     confirm_execution
-    
+
     # 開始處理
     run_processing
+
+    # 有任何檔案失敗時以非 0 結束
+    exit "$FINAL_RESULT"
 }
 
 # 錯誤處理

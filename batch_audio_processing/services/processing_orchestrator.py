@@ -27,16 +27,17 @@ from concurrent.futures import ThreadPoolExecutor, Future, as_completed
 import queue
 
 # 本地模組
-from batch_audio_models import (
-    ProcessingConfig, 
-    FileInfo, 
-    TranscriptionResult, 
+from ..core.models import (
+    ProcessingConfig,
+    FileInfo,
+    TranscriptionResult,
     SummaryResult,
     APIConfig
 )
-from batch_transcription_service import TranscriptionService, ProgressTracker
-from batch_summary_service import SummaryService, SummaryRequest
-from batch_document_generator import DocumentGenerator, DocumentResult
+from cli_transcribe import audio_duration_seconds, merge_srt, parse_srt
+from .transcription_service import TranscriptionService, ProgressTracker
+from .summary_service import SummaryService, SummaryRequest
+from .document_generator import DocumentGenerator, DocumentResult
 
 # 設定日誌
 logger = logging.getLogger(__name__)
@@ -248,16 +249,25 @@ class ProcessingOrchestrator:
     Requirements: 6.1, 6.2
     """
     
-    def __init__(self, config: ProcessingConfig, api_config: Optional[APIConfig] = None):
+    def __init__(self, config: ProcessingConfig, api_config: Optional[APIConfig] = None,
+                 error_handler: Optional[Any] = None,
+                 logging_system: Optional[Any] = None,
+                 output_dir: Optional[str] = None):
         """
         初始化處理編排器
         
         Args:
             config: 處理配置
             api_config: API 配置
+            error_handler: 呼叫端的錯誤處理器（可選，檔案失敗時會通知它）
+            logging_system: 呼叫端的日誌系統（可選）
+            output_dir: 文件輸出目錄（可選，process_batch 也可以逐次指定）
         """
         self.config = config
         self.api_config = api_config or APIConfig()
+        self.error_handler = error_handler
+        self.logging_system = logging_system
+        self.output_dir = str(output_dir) if output_dir else None
         
         # 初始化服務組件
         self._initialize_services()
@@ -290,8 +300,13 @@ class ProcessingOrchestrator:
                 progress_tracker=self.progress_tracker
             )
             
-            # 初始化摘要服務
-            self.summary_service = SummaryService(self.config)
+            # 初始化摘要服務。摘要需要 Google 金鑰；只有轉錄供應商的金鑰時
+            # 仍然要能轉錄，所以這裡不讓摘要服務擋住整個流程。
+            try:
+                self.summary_service = SummaryService(self.config)
+            except ValueError as e:
+                self.summary_service = None
+                logger.warning(f"摘要服務不可用，文件將只包含轉錄內容: {e}")
             
             # 初始化文件生成器
             self.document_generator = DocumentGenerator(self.config)
@@ -338,19 +353,27 @@ class ProcessingOrchestrator:
             result.status = ProcessingStatus.SUMMARIZING
             logger.info(f"階段 2: 開始摘要 - {file_info.audio_name}")
             
-            summary_request = SummaryRequest(
-                transcript=transcription_result.content,
-                agenda_content=file_info.agenda_content,
-                agenda_path=file_info.agenda_path,
-                audio_folder=str(Path(file_info.audio_path).parent),
-                file_name=file_info.audio_name,
-                language=self.config.transcription_language
-            )
-            
-            summary_result = self.summary_service.generate_summary(summary_request)
+            if self.summary_service is None:
+                summary_result = SummaryResult(
+                    success=False,
+                    error="摘要服務不可用（未設定 Google API 金鑰）"
+                )
+            else:
+                summary_request = SummaryRequest(
+                    transcript=transcription_result.content,
+                    agenda_content=file_info.agenda_content,
+                    agenda_path=file_info.agenda_path,
+                    audio_folder=str(Path(file_info.audio_path).parent),
+                    file_name=file_info.audio_name,
+                    language=self.config.transcription_language
+                )
+
+                summary_result = self.summary_service.generate_summary(summary_request)
             result.summary = summary_result
             
-            if not summary_result.success:
+            if self.summary_service is None:
+                logger.warning(f"略過摘要: {summary_result.error}")
+            elif not summary_result.success:
                 logger.warning(f"摘要生成失敗，但繼續處理: {summary_result.error}")
                 # 摘要失敗不影響整體處理，使用原始轉錄內容
                 summary_result = SummaryResult(
@@ -370,7 +393,8 @@ class ProcessingOrchestrator:
             document_result = self.document_generator.generate_documents(
                 file_info=file_info,
                 transcription_result=transcription_result,
-                summary_result=summary_result
+                summary_result=summary_result,
+                output_dir=self._output_dir_for(file_info)
             )
             
             if document_result.success:
@@ -398,8 +422,15 @@ class ProcessingOrchestrator:
         except Exception as e:
             error_msg = f"處理檔案時發生錯誤: {str(e)}"
             logger.error(error_msg)
+            failed_stage = result.status.value
             result.mark_completed(success=False, error=error_msg)
             
+            if self.error_handler is not None:
+                self.error_handler.handle_error(e, {
+                    'file_path': file_info.audio_path,
+                    'stage': failed_stage
+                })
+
             # 更新統計資訊
             with self.processing_lock:
                 self.stats['total_processed'] += 1
@@ -408,6 +439,12 @@ class ProcessingOrchestrator:
             
             return result
     
+    def _output_dir_for(self, file_info: FileInfo) -> str:
+        """文件輸出目錄：呼叫端指定的目錄，否則是音訊檔旁的 output 資料夾"""
+        if self.output_dir:
+            return self.output_dir
+        return str(Path(file_info.audio_path).parent / "output")
+
     def validate_file_for_processing(self, file_info: FileInfo) -> tuple[bool, str]:
         """
         驗證檔案是否可以處理
@@ -524,7 +561,8 @@ class ProcessingOrchestrator:
         """取得當前進度資訊"""
         return self.progress_tracker.get_progress_info()
     
-    def process_batch(self, file_infos: List[FileInfo]) -> BatchProcessingResult:
+    def process_batch(self, file_infos: List[FileInfo],
+                      output_dir: Optional[str] = None) -> BatchProcessingResult:
         """
         批次處理多個檔案
         
@@ -532,10 +570,14 @@ class ProcessingOrchestrator:
         
         Args:
             file_infos: 檔案資訊列表
+            output_dir: 文件輸出目錄（可選，未指定時沿用建構時的設定）
             
         Returns:
             批次處理結果
         """
+        if output_dir:
+            self.output_dir = str(output_dir)
+
         if not file_infos:
             logger.warning("沒有檔案需要處理")
             return BatchProcessingResult(total_files=0)
@@ -861,8 +903,8 @@ class ProcessingOrchestrator:
         
         logger.info(f"開始批次處理並生成組合輸出: {len(file_infos)} 個檔案")
         
-        # 先進行正常的批次處理
-        batch_result = self.process_batch(file_infos)
+        # 先進行正常的批次處理（個別文件也寫到同一個輸出目錄）
+        batch_result = self.process_batch(file_infos, output_dir)
         
         if batch_result.successful_files == 0:
             logger.error("沒有成功處理的檔案，無法生成組合輸出")
@@ -940,81 +982,27 @@ class ProcessingOrchestrator:
         
         return combined_files
     
-    def _generate_combined_srt(self, results: List[FileProcessingResult], 
-                             output_dir: str) -> Optional[str]:
-        """
-        生成組合 SRT 檔案，支援連續時間戳記處理
-        
-        Args:
-            results: 處理結果列表
-            output_dir: 輸出目錄
-            
-        Returns:
-            生成的 SRT 檔案路徑
-        """
-        try:
-            output_file = Path(output_dir) / "combined_transcription.srt"
-            
-            srt_entries = []
-            current_index = 1
-            current_time_offset = 0.0  # 累積時間偏移（秒）
-            
-            for i, result in enumerate(results):
-                if not result.transcription or not result.transcription.success:
-                    continue
-                
-                file_name = result.file_info.audio_name
-                content = result.transcription.content
-                
-                # 添加檔案分隔符
-                separator_entry = self._create_srt_entry(
-                    index=current_index,
-                    start_time=current_time_offset,
-                    end_time=current_time_offset + 3.0,  # 3秒的分隔符
-                    text=f"=== {file_name} ==="
-                )
-                srt_entries.append(separator_entry)
-                current_index += 1
-                current_time_offset += 3.0
-                
-                # 處理轉錄內容
-                # 如果內容已經是 SRT 格式，解析並調整時間戳記
-                if self._is_srt_format(content):
-                    parsed_entries = self._parse_srt_content(content)
-                    for entry in parsed_entries:
-                        adjusted_entry = self._adjust_srt_timestamps(entry, current_time_offset)
-                        adjusted_entry['index'] = current_index
-                        srt_entries.append(self._format_srt_entry(adjusted_entry))
-                        current_index += 1
-                    
-                    # 更新時間偏移（假設每個檔案平均 5 分鐘）
-                    current_time_offset += 300.0  # 5 分鐘
-                else:
-                    # 如果是純文字，創建單一 SRT 條目
-                    text_entry = self._create_srt_entry(
-                        index=current_index,
-                        start_time=current_time_offset,
-                        end_time=current_time_offset + 60.0,  # 假設 1 分鐘
-                        text=content[:500] + "..." if len(content) > 500 else content
-                    )
-                    srt_entries.append(text_entry)
-                    current_index += 1
-                    current_time_offset += 60.0
-                
-                # 添加檔案間隔
-                current_time_offset += 2.0
-            
-            # 寫入 SRT 檔案
-            with open(output_file, 'w', encoding='utf-8') as f:
-                f.write('\n\n'.join(srt_entries))
-            
-            logger.info(f"組合 SRT 檔案已生成: {output_file}")
-            return str(output_file)
-            
-        except Exception as e:
-            logger.error(f"生成組合 SRT 檔案時發生錯誤: {e}")
+    def _generate_combined_srt(self, results: List[FileProcessingResult],
+                               output_dir: str) -> Optional[str]:
+        """串接來源字幕並按錄音長度平移時間，保留原始語句。"""
+        parts = []
+        for result in sorted(results, key=lambda item: item.file_info.audio_path):
+            if not result.transcription or not result.transcription.success:
+                continue
+            content = result.transcription.content
+            duration = audio_duration_seconds(result.file_info.audio_path)
+            if not parse_srt(content):
+                # 純文字模式原本也會匯出預估字幕；保留完整文字。
+                logger.info("估算 %s 的字幕時間", result.file_info.audio_name)
+                content = self._create_srt_entry(1, 0, duration or 60.0, content)
+            parts.append((content, duration))
+
+        if not parts:
             return None
-    
+        output_file = Path(output_dir) / "combined_transcription.srt"
+        output_file.write_text(merge_srt(parts), encoding="utf-8")
+        return str(output_file)
+
     def _create_srt_entry(self, index: int, start_time: float, end_time: float, text: str) -> str:
         """
         創建 SRT 條目
@@ -1049,30 +1037,6 @@ class ProcessingOrchestrator:
         milliseconds = int((seconds % 1) * 1000)
         
         return f"{hours:02d}:{minutes:02d}:{secs:02d},{milliseconds:03d}"
-    
-    def _is_srt_format(self, content: str) -> bool:
-        """檢查內容是否為 SRT 格式"""
-        # 簡單檢查是否包含 SRT 時間戳記格式
-        import re
-        srt_pattern = r'\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}'
-        return bool(re.search(srt_pattern, content))
-    
-    def _parse_srt_content(self, content: str) -> List[Dict[str, Any]]:
-        """解析 SRT 內容"""
-        entries = []
-        # 簡化的 SRT 解析實現
-        # 實際實現應該更加完整
-        return entries
-    
-    def _adjust_srt_timestamps(self, entry: Dict[str, Any], offset: float) -> Dict[str, Any]:
-        """調整 SRT 時間戳記"""
-        # 簡化實現
-        return entry
-    
-    def _format_srt_entry(self, entry: Dict[str, Any]) -> str:
-        """格式化 SRT 條目"""
-        # 簡化實現
-        return ""
     
     def _generate_combined_markdown(self, results: List[FileProcessingResult], 
                                   output_dir: str) -> Optional[str]:
@@ -1345,7 +1309,7 @@ if __name__ == "__main__":
     
     try:
         # 創建測試配置
-        from batch_audio_models import create_default_config
+        from ..core.models import create_default_config
         config = create_default_config()
         
         # 創建處理編排器

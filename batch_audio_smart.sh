@@ -48,7 +48,8 @@ show_usage() {
     echo ""
     echo -e "${GREEN}選項:${NC}"
     echo -e "  ${YELLOW}--model${NC} MODEL      轉錄模型 (預設: gpt-transcribe)"
-    echo -e "                     可選: gpt-transcribe, gemini-3.5-transcribe"
+    echo -e "                     可選: $(python "$SCRIPT_DIR/cli_transcribe.py" models 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
+    echo -e "                     （舊模型名稱會自動對應；srt 需使用 Gemini 轉錄模型）"
     echo -e "  ${YELLOW}--format${NC} FORMAT   輸出格式 (預設: text)"
     echo -e "                     可選: text, srt, markdown"
     echo -e "  ${YELLOW}--force${NC}           強制重新處理所有檔案（忽略已存在的轉錄）"
@@ -94,40 +95,37 @@ check_requirements() {
         echo -e "${GREEN}✅ 主程式檔案存在${NC}"
     fi
     
-    # 檢查 .env 檔案
-    if [ ! -f "$SCRIPT_DIR/.env" ]; then
-        echo -e "${RED}❌ 找不到 .env 檔案${NC}"
-        echo -e "${YELLOW}💡 請建立 .env 檔案並設定以下內容:${NC}"
-        echo -e "${CYAN}OPENAI_API_KEY=your_openai_api_key${NC}"
-        has_error=1
+    # 檢查 API 金鑰：只需要所選模型那一家的金鑰（OpenAI 或 Google），
+    # 可以放在 .env 或環境變數。實際是哪一家由 batch_audio_smart.py 依 --model 檢查。
+    if [ -n "$OPENAI_API_KEY" ] || [ -n "$GOOGLE_API_KEY" ] || [ -n "$GEMINI_API_KEY" ] || \
+       { [ -f "$SCRIPT_DIR/.env" ] && grep -q -E "^(OPENAI_API_KEY|GOOGLE_API_KEY|GEMINI_API_KEY)=." "$SCRIPT_DIR/.env"; }; then
+        echo -e "${GREEN}✅ 已找到 API 金鑰設定${NC}"
     else
-        # 檢查 OpenAI API Key
-        if grep -q "OPENAI_API_KEY=" "$SCRIPT_DIR/.env"; then
-            echo -e "${GREEN}✅ OpenAI API Key 已設定${NC}"
-        else
-            echo -e "${RED}❌ 請在 .env 檔案中設定 OPENAI_API_KEY${NC}"
-            has_error=1
-        fi
+        echo -e "${RED}❌ 找不到 API 金鑰${NC}"
+        echo -e "${YELLOW}💡 請在 .env 檔案設定所選模型需要的金鑰:${NC}"
+        echo -e "${CYAN}OPENAI_API_KEY=...   （OpenAI 轉錄模型）${NC}"
+        echo -e "${CYAN}GOOGLE_API_KEY=...   （Gemini 轉錄模型）${NC}"
+        has_error=1
     fi
     
     # 檢查必要的 Python 套件（使用虛擬環境時簡化檢查）
     echo -e "${BLUE}📦 檢查 Python 套件...${NC}"
     
     # 快速檢查關鍵套件
-    if python -c "import openai" 2>/dev/null; then
-        echo -e "${GREEN}✅ openai 套件已安裝${NC}"
+    # 兩家 SDK 只需要所選模型用到的那一個
+    if python -c "import openai" 2>/dev/null || python -c "import google.genai" 2>/dev/null; then
+        echo -e "${GREEN}✅ 轉錄 SDK 已安裝${NC}"
     else
-        echo -e "${RED}❌ 缺少 openai 套件${NC}"
-        echo -e "${YELLOW}請在虛擬環境中安裝: pip install openai${NC}"
+        echo -e "${RED}❌ 缺少轉錄 SDK（openai 或 google-genai）${NC}"
+        echo -e "${YELLOW}請在虛擬環境中安裝: pip install -r requirements.txt${NC}"
         has_error=1
     fi
     
     if python -c "import pydub" 2>/dev/null; then
         echo -e "${GREEN}✅ pydub 套件已安裝${NC}"
     else
-        echo -e "${RED}❌ 缺少 pydub 套件${NC}"
-        echo -e "${YELLOW}請在虛擬環境中安裝: pip install pydub${NC}"
-        has_error=1
+        # 轉錄本身不需要 pydub，只提示不中止
+        echo -e "${YELLOW}⚠️  未安裝 pydub（非必要）${NC}"
     fi
     
     # 檢查 ffmpeg
@@ -243,6 +241,9 @@ run_processing() {
         echo -e "${RED}❌ 處理過程中發生錯誤${NC}"
         echo -e "${YELLOW}請檢查日誌檔案以獲取詳細資訊${NC}"
     fi
+
+    # 把 Python 的結束碼傳回去，失敗時腳本以非 0 結束
+    return $exit_code
 }
 
 # 主程式

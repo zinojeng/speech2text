@@ -5,17 +5,18 @@ Batch Audio Processor for ADA 2025 Conference
 
 此程式用於自動化處理音訊檔案，包含：
 1. 搜索指定資料夾中的所有音訊檔案和格式化文字文件
-2. 使用 GPT-4o 進行語音轉錄
-3. 使用 Gemini 2.5 Pro 進行摘要處理
+2. 依所選模型用 OpenAI 或 Gemini 進行語音轉錄（共用 API transcription.transcribe_file）
+3. 使用 Gemini 進行摘要處理
 4. 將結果轉換為 Word 文件
 
 使用方法:
     python batch_audio_processor.py
     或
-    python batch_audio_processor.py <資料夾路徑>
+    python batch_audio_processor.py <資料夾路徑> [模型]
 
 環境需求:
-- .env 檔案中需包含 OPENAI_API_KEY 和 GOOGLE_API_KEY
+- 摘要一律使用 Gemini，.env 需包含 GOOGLE_API_KEY
+- 轉錄模型為 OpenAI 時另需 OPENAI_API_KEY
 - 音訊檔案需有同名的文字檔案作為 agenda 內容
 """
 
@@ -26,16 +27,13 @@ import logging
 from pathlib import Path
 from typing import List, Dict, Optional
 from dotenv import load_dotenv
-from openai import OpenAI
 from docx import Document
 from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
 import re
 import time
 
-# 導入現有的工具函數
-from utils import split_large_audio, check_file_size
-from audio2text.gpt4o_stt import transcribe_audio_gpt4o
-from pydub import AudioSegment
+import cli_transcribe
+from cli_transcribe import DEFAULT_MODEL
 from gemini_client import GeminiTextModel
 from model_config import GEMINI_REFINE
 
@@ -76,34 +74,34 @@ rewrite or 順暢演講者內容，100%儘可能完整呈現，加入一些粗�
 class BatchAudioProcessor:
     """批次音訊處理器"""
     
-    def __init__(self, model="gpt-transcribe", output_format="text"):
+    def __init__(self, model=DEFAULT_MODEL, output_format="text"):
         """
         初始化處理器
         
         Args:
-            model: 使用的轉錄模型 (gpt-transcribe 或 gemini-3.5-transcribe)
+            model: 使用的轉錄模型（OpenAI 或 Gemini 轉錄模型，接受舊名稱）
             output_format: 輸出格式 (text, markdown, srt)
         """
-        self.openai_client = None
-        self.transcribe_model = model
+        self.transcribe_model = cli_transcribe.resolve_model(model)
         self.output_format = output_format
+        self.transcribe_api_key = None
+        self.google_key = None
         self.setup_apis()
     
     def setup_apis(self):
-        """設定 API 客戶端"""
-        # 設定 OpenAI API
-        openai_key = os.getenv('OPENAI_API_KEY')
-        if not openai_key:
-            raise ValueError("請在 .env 檔案中設定 OPENAI_API_KEY")
+        """檢查 API 金鑰：轉錄只要求所選模型那一家，摘要固定使用 Gemini"""
+        self.transcribe_api_key = cli_transcribe.require_api_key(self.transcribe_model)
+        logger.info(
+            f"轉錄 API 設定完成: {self.transcribe_model} "
+            f"({cli_transcribe.provider_for(self.transcribe_model)})"
+        )
 
-        self.openai_client = OpenAI(api_key=openai_key)
-        logger.info("OpenAI API 設定完成")
-
-        # 設定 Google Gemini API
-        google_key = os.getenv('GOOGLE_API_KEY')
+        # 摘要使用 Google Gemini API
+        google_key = os.getenv('GOOGLE_API_KEY') or os.getenv('GEMINI_API_KEY')
         if not google_key:
-            raise ValueError("請在 .env 檔案中設定 GOOGLE_API_KEY")
+            raise ValueError("請在 .env 檔案中設定 GOOGLE_API_KEY（摘要使用 Gemini）")
 
+        self.google_key = google_key
         logger.info("Google Gemini API 設定完成")
     
     def get_folder_path(self) -> str:
@@ -177,7 +175,7 @@ class BatchAudioProcessor:
     
     def transcribe_audio(self, audio_path: str) -> Optional[str]:
         """
-        使用 GPT-4o 轉錄音訊檔案，支援大檔案分割
+        轉錄音訊檔案（依模型分派到 OpenAI 或 Gemini）
 
         Args:
             audio_path: 音訊檔案路徑
@@ -186,67 +184,16 @@ class BatchAudioProcessor:
             轉錄文字，失敗時返回 None
         """
         try:
-            logger.info(f"開始轉錄音訊: {audio_path}")
-            
-            # 檢查檔案大小，如果太大則分割
-            if check_file_size(audio_path):
-                logger.info(f"檔案較大，進行分割處理: {audio_path}")
-                segments = split_large_audio(audio_path)
-                
-                if not segments:
-                    logger.error("音訊分割失敗")
-                    return None
-                
-                # 分別轉錄每個片段
-                full_transcript = ""
-                for i, segment_path in enumerate(segments):
-                    logger.info(f"轉錄片段 {i+1}/{len(segments)}: {segment_path}")
-                    
-                    try:
-                        with open(segment_path, "rb") as audio_file:
-                            transcript = self.openai_client.audio.transcriptions.create(
-                                model=self.transcribe_model,
-                                file=audio_file,
-                                language="zh",
-                                response_format="text"
-                            )
-                        
-                        full_transcript += transcript.text + " "
-                        logger.info(f"片段 {i+1} 轉錄完成")
-                        
-                        # 清理臨時檔案
-                        if os.path.exists(segment_path):
-                            os.remove(segment_path)
-                            
-                    except Exception as e:
-                        logger.error(f"片段 {i+1} 轉錄失敗: {e}")
-                        # 清理臨時檔案
-                        if os.path.exists(segment_path):
-                            os.remove(segment_path)
-                        continue
-                    
-                    # 避免 API 限制，加入延遲
-                    time.sleep(2)
-                
-                if full_transcript.strip():
-                    logger.info(f"所有片段轉錄完成，總長度: {len(full_transcript)}")
-                    return full_transcript.strip()
-                else:
-                    logger.error("所有片段轉錄都失敗")
-                    return None
-            
-            else:
-                # 檔案大小正常，直接轉錄
-                with open(audio_path, "rb") as audio_file:
-                    transcript = self.openai_client.audio.transcriptions.create(
-                        model=self.transcribe_model,
-                        file=audio_file,
-                        language="zh",
-                        response_format="text"
-                    )
-
-                logger.info(f"轉錄完成，文字長度: {len(transcript.text)}")
-                return transcript.text
+            logger.info(f"開始轉錄音訊: {audio_path} ({self.transcribe_model})")
+            transcript = cli_transcribe.transcribe(
+                audio_path,
+                model=self.transcribe_model,
+                language="zh",
+                output_format="text",
+                api_key=self.transcribe_api_key,
+            )
+            logger.info(f"轉錄完成，文字長度: {len(transcript)}")
+            return transcript
 
         except Exception as e:
             logger.error(f"轉錄失敗: {e}")
@@ -346,7 +293,7 @@ class BatchAudioProcessor:
                               agenda: Optional[str] = None,
                               audio_folder: Optional[str] = None) -> Optional[str]:
         """
-        使用 Gemini 2.5 Pro 進行摘要處理
+        使用 Gemini 進行摘要處理
 
         Args:
             transcript: 轉錄文字
@@ -357,10 +304,10 @@ class BatchAudioProcessor:
             摘要文字，失敗時返回 None
         """
         try:
-            logger.info("開始使用 Gemini 2.5 Pro 進行摘要處理")
+            logger.info(f"開始使用 {GEMINI_REFINE} 進行摘要處理")
 
             # 建立模型
-            model = GeminiTextModel(GEMINI_REFINE, api_key=google_key)
+            model = GeminiTextModel(GEMINI_REFINE, api_key=self.google_key)
 
             # 構建提示詞
             user_prompt = f"""請根據以下轉錄內容進行摘要處理：
@@ -622,10 +569,12 @@ class BatchAudioProcessor:
 def main():
     """主函數"""
     try:
-        # 檢查命令行參數中是否指定模型
-        model = "gpt-transcribe"  # 預設使用 mini 版本
-        if len(sys.argv) > 2 and sys.argv[2] in ["gpt-transcribe", "gemini-3.5-transcribe"]:
-            model = sys.argv[2]
+        # 檢查命令行參數中是否指定模型（接受舊名稱，自動升級）
+        model = DEFAULT_MODEL
+        if len(sys.argv) > 2:
+            model = cli_transcribe.resolve_model(sys.argv[2])
+            if model != sys.argv[2]:
+                print(f"ℹ️  模型 {sys.argv[2]} 已改用 {model}")
         
         print(f"🤖 使用轉錄模型: {model}")
         processor = BatchAudioProcessor(model=model)
@@ -645,6 +594,10 @@ def main():
         print(f"成功處理: {success_files}")
         print(f"處理失敗: {total_files - success_files}")
         print(f"報告位置: {report_path}")
+
+        # 沒有任何音訊檔案，或有檔案處理失敗，都以非 0 結束
+        if total_files == 0 or success_files < total_files:
+            sys.exit(1)
 
     except Exception as e:
         logger.error(f"程式執行失敗: {e}")

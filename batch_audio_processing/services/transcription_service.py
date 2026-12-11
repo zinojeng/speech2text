@@ -2,7 +2,8 @@
 批次音訊處理系統 - 轉錄服務包裝器
 Transcription Service Wrapper for Batch Audio Processing
 
-此模組提供轉錄服務的統一介面，整合現有的 audio2text/gpt4o_stt.py 功能，
+此模組提供轉錄服務的統一介面，經 cli_transcribe 呼叫共用 API
+transcription.transcribe_file（依模型分派到 OpenAI 或 Gemini），
 支援多種轉錄模型、錯誤處理和重試機制。
 
 Requirements: 2.1, 2.2, 8.1, 8.2
@@ -25,9 +26,7 @@ from ..core.models import (
     TranscriptionModel,
     APIConfig
 )
-# 這些工具函數需要重新實現或從其他地方導入
-# from utils import check_file_size, split_large_audio, calculate_tokens_and_cost
-from audio2text.gpt4o_stt import transcribe_audio_gpt4o
+import cli_transcribe
 
 # 設定日誌
 logger = logging.getLogger(__name__)
@@ -259,18 +258,29 @@ class TranscriptionService:
         logger.info(f"轉錄服務初始化完成，模型: {config.transcription_model.value}")
     
     def _validate_api_keys(self) -> None:
-        """驗證 API 金鑰"""
-        validation_results = self.api_config.validate_api_keys()
-        
-        if not validation_results['openai']:
+        """驗證 API 金鑰：只要求所選轉錄模型那一家的金鑰"""
+        if not self._transcription_api_key():
+            names = " 或 ".join(
+                cli_transcribe.key_env_names(self.config.transcription_model.value)
+            )
             raise TranscriptionError(
-                "OpenAI API 金鑰無效或缺失",
+                f"轉錄模型 {self.config.transcription_model.value} 需要 {names}",
                 error_type="api_key_error",
                 retryable=False
             )
         
         logger.info("API 金鑰驗證通過")
     
+    def _transcription_api_key(self) -> Optional[str]:
+        """所選轉錄模型所屬供應商的金鑰（絕不把別家的金鑰送過去）"""
+        model = self.config.transcription_model.value
+        if cli_transcribe.provider_for(model) == "openai":
+            key = self.api_config.openai_api_key
+        else:
+            key = self.api_config.google_api_key
+        key = (key or "").strip()
+        return key or cli_transcribe.api_key_for(model)
+
     def transcribe_audio(self, file_info: FileInfo) -> TranscriptionResult:
         """轉錄音訊檔案"""
         start_time = time.time()
@@ -292,12 +302,8 @@ class TranscriptionService:
             if not is_valid:
                 raise TranscriptionError(error_msg, error_type="file_validation_error", retryable=False)
             
-            # 檢查檔案大小，決定是否需要分割
-            if file_info.is_large_file(self.config.max_file_size_mb):
-                logger.info(f"檔案過大 ({file_info.file_size_mb:.1f}MB)，將進行分割處理")
-                result = self._transcribe_large_file(file_info)
-            else:
-                result = self._transcribe_single_file(file_info)
+            # 大檔切割由共用 API 依供應商的限制處理，這裡不再自行分割
+            result = self._transcribe_single_file(file_info)
             
             # 更新統計資訊
             processing_time = time.time() - start_time
@@ -339,7 +345,9 @@ class TranscriptionService:
         """轉錄單一檔案（帶重試機制）"""
         last_error = None
         
-        for attempt in range(self.retry_config.max_attempts):
+        # retry_attempts=0 代表「不重試」，仍然要轉錄一次
+        max_attempts = max(1, self.retry_config.max_attempts)
+        for attempt in range(max_attempts):
             try:
                 if attempt > 0:
                     delay = self._calculate_retry_delay(attempt)
@@ -355,13 +363,13 @@ class TranscriptionService:
                     time.sleep(delay)
                     self.stats['retry_attempts'] += 1
                 
-                # 呼叫現有的轉錄函數
-                content = transcribe_audio_gpt4o(
-                    file_path=file_info.audio_path,
-                    api_key=self.api_config.openai_api_key,
+                # 經共用 API 轉錄（依模型分派到 OpenAI 或 Gemini）
+                content = cli_transcribe.transcribe(
+                    file_info.audio_path,
                     model=self.config.transcription_model.value,
                     language=self.config.transcription_language,
-                    output_format="text"
+                    output_format="text",
+                    api_key=self._transcription_api_key(),
                 )
                 
                 return TranscriptionResult(
@@ -384,205 +392,16 @@ class TranscriptionService:
                     break
                 
                 # 如果是最後一次嘗試，不再重試
-                if attempt == self.retry_config.max_attempts - 1:
-                    logger.error(f"已達到最大重試次數 ({self.retry_config.max_attempts})")
+                if attempt == max_attempts - 1:
+                    logger.error(f"已達到最大重試次數 ({max_attempts})")
                     break
         
         # 所有重試都失敗
         return TranscriptionResult(
             success=False,
-            error=f"轉錄失敗 (重試 {self.retry_config.max_attempts} 次): {str(last_error)}",
+            error=f"轉錄失敗 (嘗試 {max_attempts} 次): {str(last_error)}",
             model_used=self.config.transcription_model.value
         )
-    
-    def _transcribe_large_file(self, file_info: FileInfo) -> TranscriptionResult:
-        """轉錄大型檔案（分割處理）"""
-        temp_files = []
-        temp_dir = None
-        
-        try:
-            logger.info(f"開始處理大型檔案: {file_info.audio_name} ({file_info.file_size_mb:.1f}MB)")
-            
-            # 創建臨時目錄
-            temp_dir = tempfile.mkdtemp(prefix=f"transcription_{file_info.audio_name}_")
-            logger.debug(f"創建臨時目錄: {temp_dir}")
-            
-            # 分割音訊檔案
-            segment_paths = split_large_audio(
-                file_info.audio_path,
-                max_duration_seconds=self.config.segment_duration_seconds
-            )
-            
-            if not segment_paths:
-                raise TranscriptionError(
-                    "音訊檔案分割失敗，可能是格式不支援或檔案損壞",
-                    error_type="file_processing_error",
-                    retryable=False
-                )
-            
-            # 如果分割後只有一個檔案，說明原檔案不需要分割
-            if len(segment_paths) == 1 and segment_paths[0] == file_info.audio_path:
-                logger.info("檔案無需分割，直接轉錄")
-                return self._transcribe_single_file(file_info)
-            
-            temp_files = segment_paths
-            logger.info(f"檔案已分割為 {len(segment_paths)} 個片段")
-            
-            # 轉錄每個片段
-            all_transcripts = []
-            total_tokens = 0
-            successful_segments = 0
-            
-            for i, segment_path in enumerate(segment_paths):
-                segment_name = Path(segment_path).name
-                logger.info(f"轉錄片段 {i + 1}/{len(segment_paths)}: {segment_name}")
-                
-                # 更新片段進度
-                self.progress_tracker.update_segment_progress(i, len(segment_paths))
-                
-                # 創建片段的 FileInfo
-                segment_info = FileInfo(
-                    audio_path=segment_path,
-                    audio_name=f"{file_info.audio_name}_segment_{i + 1:03d}"
-                )
-                
-                # 轉錄片段
-                segment_result = self._transcribe_single_file(segment_info)
-                
-                if segment_result.success:
-                    successful_segments += 1
-                    all_transcripts.append(segment_result.content)
-                    if segment_result.token_count:
-                        total_tokens += segment_result.token_count
-                    logger.debug(f"片段 {i + 1} 轉錄成功，內容長度: {len(segment_result.content)}")
-                else:
-                    logger.error(f"片段 {i + 1} 轉錄失敗: {segment_result.error}")
-                    all_transcripts.append(f"\n[--- 片段 {i + 1} 轉錄失敗: {segment_result.error} ---]\n")
-                
-                # 更新完成的片段進度
-                self.progress_tracker.update_segment_progress(i + 1, len(segment_paths))
-                
-                # 添加 API 速率限制延遲
-                if i < len(segment_paths) - 1:
-                    delay = self.config.api_rate_limit_delay
-                    if delay > 0:
-                        logger.debug(f"API 速率限制延遲: {delay} 秒")
-                        time.sleep(delay)
-            
-            # 合併所有轉錄結果
-            combined_content = self._merge_segment_transcripts(all_transcripts, file_info.audio_name)
-            
-            # 計算整體成功率
-            success_rate = successful_segments / len(segment_paths) if segment_paths else 0
-            
-            # 判斷整體是否成功（至少 50% 的片段成功）
-            overall_success = success_rate >= 0.5
-            
-            if not overall_success:
-                error_msg = f"大部分片段轉錄失敗 (成功: {successful_segments}/{len(segment_paths)})"
-                logger.error(error_msg)
-                return TranscriptionResult(
-                    success=False,
-                    error=error_msg,
-                    content=combined_content,
-                    model_used=self.config.transcription_model.value,
-                    segments_processed=len(segment_paths)
-                )
-            
-            logger.info(f"大型檔案轉錄完成: 成功 {successful_segments}/{len(segment_paths)} 片段")
-            
-            return TranscriptionResult(
-                success=True,
-                content=combined_content,
-                model_used=self.config.transcription_model.value,
-                language_detected=self.config.transcription_language,
-                token_count=total_tokens if total_tokens > 0 else None,
-                segments_processed=len(segment_paths)
-            )
-            
-        except Exception as e:
-            logger.error(f"大型檔案轉錄失敗: {e}")
-            return TranscriptionResult(
-                success=False,
-                error=f"大型檔案處理失敗: {str(e)}",
-                model_used=self.config.transcription_model.value
-            )
-        
-        finally:
-            # 清理臨時檔案和目錄
-            self._cleanup_temp_files(temp_files)
-            if temp_dir and Path(temp_dir).exists():
-                self._cleanup_temp_directory(temp_dir)
-    
-    def _merge_segment_transcripts(self, transcripts: List[str], audio_name: str) -> str:
-        """合併分段轉錄結果"""
-        if not transcripts:
-            return ""
-        
-        # 添加檔案標題
-        header = f"# {audio_name} - 語音轉錄結果\n\n"
-        
-        # 合併內容，為每個片段添加分隔符
-        merged_parts = [header]
-        
-        for i, transcript in enumerate(transcripts):
-            if transcript.strip():
-                # 添加片段標記
-                segment_header = f"## 片段 {i + 1}\n\n"
-                merged_parts.append(segment_header)
-                merged_parts.append(transcript.strip())
-                merged_parts.append("\n\n")
-        
-        return "".join(merged_parts).strip()
-    
-    def _cleanup_temp_files(self, temp_files: List[str]) -> None:
-        """清理臨時檔案"""
-        if not temp_files:
-            return
-        
-        cleaned_count = 0
-        failed_count = 0
-        
-        for temp_file in temp_files:
-            try:
-                temp_path = Path(temp_file)
-                if temp_path.exists():
-                    if self._is_temp_file(temp_file):
-                        temp_path.unlink()
-                        cleaned_count += 1
-                        logger.debug(f"已清理臨時檔案: {temp_file}")
-                    else:
-                        logger.warning(f"跳過非臨時檔案: {temp_file}")
-                else:
-                    logger.debug(f"臨時檔案已不存在: {temp_file}")
-            except Exception as e:
-                failed_count += 1
-                logger.warning(f"清理臨時檔案失敗 {temp_file}: {e}")
-        
-        if cleaned_count > 0 or failed_count > 0:
-            logger.info(f"臨時檔案清理完成: 成功 {cleaned_count} 個，失敗 {failed_count} 個")
-    
-    def _cleanup_temp_directory(self, temp_dir: str) -> None:
-        """清理臨時目錄"""
-        try:
-            import shutil
-            if Path(temp_dir).exists():
-                shutil.rmtree(temp_dir)
-                logger.debug(f"已清理臨時目錄: {temp_dir}")
-        except Exception as e:
-            logger.warning(f"清理臨時目錄失敗 {temp_dir}: {e}")
-    
-    def _is_temp_file(self, file_path: str) -> bool:
-        """檢查是否為臨時檔案"""
-        file_name = Path(file_path).name.lower()
-        temp_patterns = [
-            "temp_segment_",
-            "transcription_",
-            ".tmp",
-            "segment_"
-        ]
-        
-        return any(pattern in file_name for pattern in temp_patterns)
     
     def validate_file_for_transcription(self, file_info: FileInfo) -> tuple[bool, str]:
         """驗證檔案是否適合轉錄"""

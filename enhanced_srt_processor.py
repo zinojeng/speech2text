@@ -4,17 +4,20 @@
 Enhanced SRT Processor
 
 兩種模式的差異不再是「精度 vs 速度」，而是「時間戳來源」：
-- high_precision：gemini-3.5-transcribe，回傳真實詞級時間戳與講者標記
-- fast：gpt-transcribe，文字準確度最好，但時間軸是估算的
+- high_precision：Gemini Transcribe，回傳真實詞級時間戳
+- fast：gpt-transcribe，錄音逐字稿，但時間軸是估算的
 """
 
-import os
 import sys
 import time
 import subprocess
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple
 from dotenv import load_dotenv
+
+import cli_transcribe
+from model_config import GEMINI_TRANSCRIBE, OPENAI_TRANSCRIBE, TRANSCRIBE_PRICING_PER_MINUTE
+from stt_ui import estimate_srt
 
 # 載入環境變數
 load_dotenv()
@@ -23,27 +26,22 @@ class EnhancedSRTProcessor:
     """增強版 SRT 處理器"""
     
     def __init__(self):
-        self.openai_key = os.getenv('OPENAI_API_KEY')
-        if not self.openai_key:
-            raise ValueError("未找到 OPENAI_API_KEY")
+        # 金鑰依模式檢查（見 process_audio_to_srt_enhanced）：
+        # high_precision 只需要 Google 金鑰，不需要 OpenAI
         
         # 模型配置
         self.models = {
             'high_precision': {
-                'name': 'gemini-3.5-transcribe',
+                'name': GEMINI_TRANSCRIBE,
                 'description': '真實時間戳模式',
-                'features': ['詞級時間戳', '講者標記（最多 8 人）', '時間軸精準'],
-                'cost_multiplier': 1.1,
-                'speed_multiplier': 1.0,
-                'accuracy': '時間戳精準，文字中等'
+                'features': ['詞級時間戳', '時間軸精準'],
+                'accuracy': '使用模型回傳的詞級時間戳'
             },
             'fast': {
-                'name': 'gpt-transcribe',
+                'name': OPENAI_TRANSCRIBE,
                 'description': '文字優先模式',
-                'features': ['文字準確度最好', 'keywords 專有名詞提示', '時間軸為估算值'],
-                'cost_multiplier': 1.0,
-                'speed_multiplier': 1.0,
-                'accuracy': '文字最好，無真實時間戳'
+                'features': ['錄音逐字稿', 'keywords 專有名詞提示', '時間軸為估算值'],
+                'accuracy': '使用文字長度估算時間軸'
             }
         }
     
@@ -62,7 +60,7 @@ class EnhancedSRTProcessor:
         print(f"\n💡 智能推薦: {recommendation}")
         
         print("\n📋 請選擇處理模式:")
-        print("1. 🎯 真實時間戳模式 (gemini-3.5-transcribe)")
+        print(f"1. 🎯 真實時間戳模式 ({GEMINI_TRANSCRIBE})")
         print("   - 最準確的轉錄和時間戳")
         print("   - 語義語音活動檢測")
         print("   - 適合重要會議、專業內容")
@@ -71,7 +69,7 @@ class EnhancedSRTProcessor:
         print("   - 快速處理，經濟成本")
         print("   - 適合批量處理、一般用途")
         print()
-        print("3. 🔄 混合模式 (根據檔案類型智能選擇)")
+        print("3. 🔄 混合模式 (逐檔選擇服務)")
         print("4. 📊 查看詳細對比")
         
         while True:
@@ -97,12 +95,9 @@ class EnhancedSRTProcessor:
         print("\n📊 模式對比:")
         print("| 特性 | 真實時間戳模式 | 文字優先模式 |")
         print("|------|----------------|--------------|")
-        print("| 模型 | gemini-3.5-transcribe | gpt-transcribe |")
+        print(f"| 模型 | {GEMINI_TRANSCRIBE} | {OPENAI_TRANSCRIBE} |")
         print("| 時間戳 | 🎯 詞級真實 | 📊 依字數估算 |")
-        print("| 講者標記 | ✅ 最多 8 人 | ❌ 無 |")
-        print("| 文字準確度 | 📊 中等 | 🎯 最好 |")
-        print("| 成本 | 💰 $0.005/分 | 💵 $0.0045/分 |")
-        print("| 適用場景 | 字幕、多講者會議 | 逐字稿、專有名詞多 |")
+        print("| 適用場景 | 字幕、需要時間軸 | 逐字稿、專有名詞多 |")
     
     def _show_detailed_comparison(self):
         """顯示詳細對比"""
@@ -112,8 +107,6 @@ class EnhancedSRTProcessor:
         for mode_key, config in self.models.items():
             print(f"\n🤖 {config['description']} ({config['name']}):")
             print(f"   精度等級: {config['accuracy']}")
-            print(f"   相對成本: {config['cost_multiplier']:.1f}x")
-            print(f"   相對速度: {config['speed_multiplier']:.1f}x")
             print("   特色功能:")
             for feature in config['features']:
                 print(f"     - {feature}")
@@ -154,6 +147,13 @@ class EnhancedSRTProcessor:
         
         model_config = self.models[mode]
         model_name = model_config['name']
+
+        # 只要求這個模式所用供應商的金鑰，並在送出前擋掉給不出 SRT 的模型
+        try:
+            cli_transcribe.require_api_key(model_name)
+        except ValueError as e:
+            print(f"❌ {e}")
+            return False
         
         print(f"🤖 使用模式: {model_config['description']} ({model_name})")
         print(f"🎯 預期精度: {model_config['accuracy']}")
@@ -198,10 +198,10 @@ class EnhancedSRTProcessor:
         try:
             cmd = [
                 sys.executable,
-                "gpt4o_transcribe.py",
+                str(Path(__file__).with_name("gpt4o_transcribe.py")),
                 str(audio_path),
                 "--model", model_name,
-                "--format", "srt"
+                "--format", "text" if mode == "fast" else "srt"
             ]
             
             print(f"🔧 執行轉錄命令...")
@@ -214,8 +214,11 @@ class EnhancedSRTProcessor:
             )
             
             if result.returncode == 0:
-                with open(output_path, 'w', encoding='utf-8') as f:
-                    f.write(result.stdout)
+                content = result.stdout
+                if mode == "fast":
+                    duration = cli_transcribe.audio_duration_seconds(audio_path)
+                    content = estimate_srt([(content, 0.0, duration)])
+                output_path.write_text(content, encoding="utf-8")
                 
                 if self._is_srt_complete(output_path):
                     return True
@@ -247,7 +250,7 @@ class EnhancedSRTProcessor:
             model_config = self.models[mode]
             
             if mode == 'high_precision':
-                return f"高精度模式 - {subtitle_count} 個字幕段，預期錯誤率 < 5%"
+                return f"高精度模式 - {subtitle_count} 個字幕段"
             else:
                 return f"快速模式 - {subtitle_count} 個字幕段，建議人工校對重要部分"
                 
@@ -300,7 +303,7 @@ class EnhancedSRTProcessor:
         for ext in audio_extensions:
             audio_files.extend(folder_path.glob(f"*{ext}"))
         
-        audio_files = [f for f in audio_files if not f.name.startswith('._')]
+        audio_files = sorted(f for f in audio_files if not f.name.startswith('._'))
         
         if not audio_files:
             print("❌ 未找到音訊檔案")
@@ -316,7 +319,8 @@ class EnhancedSRTProcessor:
         stats = {'success': 0, 'failed': 0, 'skipped': 0, 'total_cost': 0, 'total_time': 0}
         start_time = time.time()
         
-        print(f"\n🎯 使用模式: {self.models[mode]['description']}")
+        mode_name = "逐檔選擇" if mode == "mixed" else self.models[mode]["description"]
+        print(f"\n🎯 使用模式: {mode_name}")
         
         for i, audio_file in enumerate(audio_files, 1):
             print(f"\n📁 處理 {i}/{len(audio_files)}: {audio_file.name}")
@@ -330,13 +334,21 @@ class EnhancedSRTProcessor:
             
             # 處理檔案
             file_start = time.time()
-            if self.process_audio_to_srt_enhanced(audio_file, mode):
+            file_mode = mode
+            if mode == "mixed":
+                choice = input(f"{audio_file.name} 使用 Gemini 詞級字幕 [1] 或 OpenAI 預估字幕 [2]？ ").strip()
+                if choice not in ("1", "2"):
+                    stats["skipped"] += 1
+                    continue
+                file_mode = "high_precision" if choice == "1" else "fast"
+            if self.process_audio_to_srt_enhanced(audio_file, file_mode):
                 stats['success'] += 1
                 file_time = time.time() - file_start
                 stats['total_time'] += file_time
                 
                 # 估算成本（假設基準）
-                estimated_cost = file_time * self.models[mode]['cost_multiplier'] * 0.01
+                duration = cli_transcribe.audio_duration_seconds(audio_file) or 0.0
+                estimated_cost = duration / 60 * TRANSCRIBE_PRICING_PER_MINUTE[self.models[file_mode]['name']]
                 stats['total_cost'] += estimated_cost
             else:
                 stats['failed'] += 1
@@ -358,7 +370,7 @@ class EnhancedSRTProcessor:
     def _show_final_stats(self, stats: dict, total_time: float, mode: str):
         """顯示最終統計"""
         print(f"\n🎉 增強版批次處理完成！")
-        print(f"   🎯 處理模式: {self.models[mode]['description']}")
+        print(f"   🎯 處理模式: {mode}")
         print(f"   ✅ 成功: {stats['success']}")
         print(f"   ❌ 失敗: {stats['failed']}")
         print(f"   ⏭️ 跳過: {stats['skipped']}")
@@ -373,14 +385,14 @@ class EnhancedSRTProcessor:
             if mode == 'fast':
                 print(f"   💡 品質建議: 快速模式完成，重要檔案建議人工校對")
             else:
-                print(f"   🎯 品質保證: 高精度模式，預期錯誤率 < 5%")
+                print(f"   🎯 時間戳來源: Gemini 詞級時間戳")
 
 def main():
     """主程式"""
     if len(sys.argv) < 2:
         print("使用方法: python enhanced_srt_processor.py <資料夾路徑> [模式]")
         print("模式選項:")
-        print("  - high_precision: 真實時間戳模式 (gemini-3.5-transcribe)")
+        print(f"  - high_precision: 真實時間戳模式 ({GEMINI_TRANSCRIBE})")
         print("  - fast: 文字優先模式 (gpt-transcribe)")
         print("  - 不指定: 互動式選擇")
         sys.exit(1)

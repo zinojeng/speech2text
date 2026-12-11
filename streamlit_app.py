@@ -1,71 +1,78 @@
 import streamlit as st
 import os
 import tempfile
-from openai import OpenAI
+from contextlib import ExitStack
+from pathlib import Path
+from shutil import copyfileobj
 import time
 
+import stt_ui
+
+# 介面輸出格式 → stt_ui 的格式代碼
+OUTPUT_FORMATS = {
+    "純文字": "text",
+    "Markdown": "markdown",
+    "SRT (含時間戳)": "srt",
+}
+
+
 def transcribe_audio(audio_file, api_key, model, language, output_format):
-    """使用 GPT-4o 模型轉錄音頻"""
-    client = OpenAI(api_key=api_key)
-    
+    """轉錄檔案或二進位串流，回傳 (文字, 錯誤訊息)。"""
     try:
-        # 根據格式設定 response_format
-        response_format = "text"
-        if output_format == "SRT (含時間戳)":
-            response_format = "srt"
-        elif output_format == "Markdown":
-            response_format = "text"  # 先取得文字再轉換為 markdown
-        
-        with st.spinner("正在轉錄音頻..."):
-            transcript = client.audio.transcriptions.create(
-                model=model,
-                file=audio_file,
-                language=language if language != "自動偵測" else None,
-                response_format=response_format
-            )
-        
-        if output_format == "Markdown":
-            # 將文字轉換為 markdown 格式
-            result = f"# 語音轉錄結果\n\n{transcript.text}\n"
-        elif output_format == "SRT (含時間戳)":
-            # SRT 格式直接回傳字串，不需要 .text 屬性
-            result = transcript
-        else:
-            # 純文字格式
-            result = transcript.text
-            
-        return result, None
-        
-    except Exception as e:
-        return None, str(e)
+        with ExitStack() as stack:
+            if hasattr(audio_file, "read"):
+                folder = stack.enter_context(tempfile.TemporaryDirectory())
+                suffix = Path(getattr(audio_file, "name", "audio.wav")).suffix
+                path = Path(folder) / ("audio" + suffix)
+                with path.open("wb") as handle:
+                    copyfileobj(audio_file, handle)
+            else:
+                path = audio_file
+            with st.spinner("正在轉錄音頻..."):
+                result, _ = stt_ui.transcribe_for_ui(
+                    path, model=model, api_key=api_key,
+                    language=None if language == "自動偵測" else language,
+                    output_format=OUTPUT_FORMATS.get(output_format, "text"),
+                )
+        return (result, None) if result.strip() else (None, "轉錄結果為空")
+    except Exception as exc:
+        return None, str(exc)
+
 
 def main():
     st.set_page_config(
-        page_title="GPT-4o 語音轉文字",
+        page_title="語音轉文字",
         page_icon="🎤",
         layout="wide"
     )
     
-    st.title("🎤 GPT-4o 語音轉文字")
-    st.markdown("使用最新的 GPT-4o 語音模型將音頻轉換為文字")
+    st.title("🎤 語音轉文字")
+    st.markdown("使用 OpenAI 或 Google Gemini 的轉錄模型將音頻轉換為文字")
     
     # 側邊欄設定
     with st.sidebar:
         st.header("⚙️ 設定")
         
-        # API Key 輸入
-        api_key = st.text_input(
-            "OpenAI API Key",
-            type="password",
-            help="請輸入您的 OpenAI API 金鑰"
-        )
-        
-        # 模型選擇
+        # 模型選擇（先選模型，金鑰欄位才知道要哪一家的）
         model = st.selectbox(
             "選擇模型",
-            options=["gpt-transcribe", "gemini-3.5-transcribe"],
+            options=list(stt_ui.TRANSCRIBE_MODELS),
             index=0,
-            help="選擇要使用的 GPT-4o 語音模型"
+            format_func=stt_ui.model_label,
+            help="OpenAI 不回傳時間戳；Gemini 提供詞級時間戳，SRT 請選 Gemini"
+        )
+        provider = stt_ui.provider_of(model)
+        key_name = stt_ui.key_label(model)
+
+        # API Key 輸入：每家供應商各自的欄位，切換模型不會互相覆蓋
+        typed_key = st.text_input(
+            key_name,
+            type="password",
+            key=f"api_key_{provider}",
+            help=f"請輸入您的 {key_name}；留空則使用環境變數"
+        )
+        api_key = stt_ui.resolve_api_key(
+            model, openai_key=typed_key, google_key=typed_key
         )
         
         # 語言選擇
@@ -95,12 +102,14 @@ def main():
             index=0,
             help="選擇轉錄結果的輸出格式"
         )
+        if output_format == "SRT (含時間戳)" and provider == stt_ui.PROVIDER_OPENAI:
+            st.warning(stt_ui.ESTIMATED_SRT_NOTICE)
         
         st.markdown("---")
         st.markdown("### 💡 使用說明")
         st.markdown("""
-        1. 輸入 OpenAI API 金鑰
-        2. 選擇適合的模型和語言
+        1. 選擇模型，輸入該模型供應商的 API 金鑰
+        2. 選擇語言與輸出格式
         3. 上傳音頻檔案
         4. 點擊「開始轉錄」
         """)
@@ -131,66 +140,57 @@ def main():
         # 轉錄按鈕
         if st.button("🚀 開始轉錄", type="primary", use_container_width=True):
             if not api_key:
-                st.error("❌ 請先輸入 OpenAI API 金鑰")
+                st.error(f"❌ 請先輸入 {key_name}")
             elif not uploaded_file:
                 st.error("❌ 請先上傳音頻檔案")
             else:
                 # 處理語言代碼
                 lang_code = None if language == "自動偵測" else language.split(" ")[0]
                 
-                # 建立臨時檔案
-                with tempfile.NamedTemporaryFile(delete=False, suffix=f".{uploaded_file.name.split('.')[-1]}") as tmp_file:
-                    tmp_file.write(uploaded_file.getvalue())
-                    tmp_file_path = tmp_file.name
+                # 開始轉錄
+                start_time = time.time()
+                uploaded_file.seek(0)
+
+                result, error = transcribe_audio(
+                    uploaded_file, api_key, model, lang_code, output_format
+                )
                 
-                try:
-                    # 開始轉錄
-                    start_time = time.time()
+                end_time = time.time()
+
+                if error:
+                    st.error(f"❌ 轉錄失敗: {error}")
+                else:
+                    st.success(f"✅ 轉錄完成！耗時: {end_time - start_time:.2f} 秒")
                     
-                    with open(tmp_file_path, "rb") as audio_file:
-                        result, error = transcribe_audio(
-                            audio_file, api_key, model, lang_code, output_format
-                        )
-                    
-                    end_time = time.time()
-                    
-                    if error:
-                        st.error(f"❌ 轉錄失敗: {error}")
+                    # 顯示結果
+                    if output_format == "Markdown":
+                        st.markdown(result)
+                    elif output_format == "SRT (含時間戳)":
+                        if provider == stt_ui.PROVIDER_OPENAI:
+                            st.warning(f"⚠️ {stt_ui.ESTIMATED_SRT_NOTICE}")
+                        st.code(result, language="srt")
                     else:
-                        st.success(f"✅ 轉錄完成！耗時: {end_time - start_time:.2f} 秒")
-                        
-                        # 顯示結果
-                        if output_format == "Markdown":
-                            st.markdown(result)
-                        elif output_format == "SRT (含時間戳)":
-                            st.code(result, language="srt")
-                        else:
-                            st.text_area("轉錄結果", result, height=400)
-                        
-                        # 下載按鈕
-                        file_extension = {
-                            "純文字": "txt",
-                            "Markdown": "md", 
-                            "SRT (含時間戳)": "srt"
-                        }[output_format]
-                        
-                        st.download_button(
-                            label=f"📥 下載 {output_format} 檔案",
-                            data=result,
-                            file_name=f"transcript.{file_extension}",
-                            mime=f"text/{file_extension}"
-                        )
-                        
-                finally:
-                    # 清除臨時檔案
-                    if os.path.exists(tmp_file_path):
-                        os.unlink(tmp_file_path)
-    
+                        st.text_area("轉錄結果", result, height=400)
+                    
+                    # 下載按鈕
+                    file_extension = {
+                        "純文字": "txt",
+                        "Markdown": "md",
+                        "SRT (含時間戳)": "srt"
+                    }[output_format]
+                    
+                    st.download_button(
+                        label=f"📥 下載 {output_format} 檔案",
+                        data=result,
+                        file_name=f"transcript.{file_extension}",
+                        mime="text/markdown" if file_extension == "md" else "text/plain"
+                    )
+
     # 頁腳資訊
     st.markdown("---")
     st.markdown("""
     <div style='text-align: center; color: #666;'>
-        <p>🤖 使用 GPT-4o 語音模型 | 🔐 API 金鑰不會被儲存</p>
+        <p>🤖 OpenAI / Gemini 轉錄模型 | 🔐 API 金鑰不會被儲存</p>
     </div>
     """, unsafe_allow_html=True)
 

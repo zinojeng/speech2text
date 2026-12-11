@@ -1,105 +1,143 @@
 """
 gpt4o_transcribe.py
 
-此程式用於測試使用新的 GPT-4o 語音轉文字模型，
-提供兩種模型:
-- gpt-transcribe
-- gpt-transcribe
-
-參考文件: https://platform.openai.com/docs/guides/speech-to-text
+單檔語音轉文字命令列工具。檔名是歷史遺留；實際依 --model 分派到 OpenAI 或
+Gemini（經共用 API transcription.transcribe_file）。
 
 使用方法:
-  python gpt4o_transcribe.py <音訊檔案路徑> [--model <模型名稱>] [--language <語言代碼>] [--format <輸出格式>]
+  python gpt4o_transcribe.py <音訊檔案路徑> [--model <模型名稱>]
+         [--language <語言代碼>] [--format text|markdown|srt]
+         [--keywords 詞1,詞2] [--output <輸出檔案>]
 
-請確保已安裝 openai 套件:
-  pip install openai>=1.0.0
+輸出約定（audio_auto.sh 等腳本依賴這個約定）:
+  - stdout 只有轉錄結果本身（或用 --output 直接寫檔）
+  - 進度與錯誤訊息一律寫到 stderr
+  - 失敗時結束碼非 0，且不會留下輸出檔
 
-並在環境變數中設定 OPENAI_API_KEY。
+金鑰: OpenAI 模型讀 OPENAI_API_KEY；Gemini 模型讀 GOOGLE_API_KEY
+（或 GEMINI_API_KEY）。只需要設定所選模型那一家的金鑰。
 
-支援的語言代碼:
-- zh: 中文
-- en: 英文
-- ja: 日文
-- ko: 韓文
-等等...
+SRT 需要真實時間戳，只有 Gemini 轉錄模型給得出來；OpenAI 模型搭配
+--format srt 會直接報錯。
 """
 
-import os
-import sys
 import argparse
-from openai import OpenAI
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+import cli_transcribe
+from cli_transcribe import DEFAULT_MODEL, OUTPUT_FORMATS
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="使用新的 GPT-4o 語音轉文字模型"
-    )
-    parser.add_argument(
-        "audio_file",
-        type=str,
-        help="音訊檔案路徑"
-    )
+def build_parser():
+    parser = argparse.ArgumentParser(description="語音轉文字（OpenAI / Gemini）")
+    parser.add_argument("audio_file", type=str, help="音訊檔案路徑")
     parser.add_argument(
         "--model",
-        type=str,
-        default="gpt-transcribe",
-        help="選擇模型: gpt-transcribe, gemini-3.5-transcribe"
+        type=cli_transcribe.model_argument,
+        default=DEFAULT_MODEL,
+        help=cli_transcribe.model_help(),
     )
     parser.add_argument(
         "--language",
         type=str,
         default="zh",
-        help="指定語言代碼 (預設: zh)"
+        help="指定語言代碼 (預設: zh)",
     )
     parser.add_argument(
         "--format",
         type=str,
         default="text",
-        choices=["text", "markdown", "srt"],
-        help="輸出格式: text, markdown, srt (預設: text)"
+        choices=list(OUTPUT_FORMATS),
+        help="輸出格式: text, markdown, srt (預設: text)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--keywords",
+        type=str,
+        default=None,
+        help="專有名詞提示，以逗號分隔",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        type=str,
+        default=None,
+        help="把結果寫到這個檔案（預設寫到 stdout）",
+    )
+    return parser
 
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        print("請在環境變數中設定 OPENAI_API_KEY")
-        sys.exit(1)
-    
-    client = OpenAI(api_key=api_key)
+
+def _write_output(path, content):
+    """先寫暫存檔再改名，失敗或中斷時不會留下半個輸出檔。
+
+    暫存檔用 mkstemp 建在目的資料夾，每次執行檔名都不同，同時跑多個
+    轉錄也不會互相刪除或覆寫對方的暫存檔。
+    """
+    target = Path(path)
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".part"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        # 覆寫既有輸出檔時沿用它原本的權限；新檔維持 mkstemp 的權限
+        if target.exists():
+            os.chmod(temp_name, stat.S_IMODE(target.stat().st_mode))
+        os.replace(temp_name, target)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    cli_transcribe.load_env()
+
+    if not os.path.isfile(args.audio_file):
+        print(f"轉錄失敗: 找不到音訊檔案 {args.audio_file}", file=sys.stderr)
+        return 1
+
+    problem = cli_transcribe.format_error(args.model, args.format)
+    if problem:
+        print(f"錯誤：{problem}", file=sys.stderr)
+        return 1
 
     try:
-        with open(args.audio_file, "rb") as audio_file:
-            print("開始轉錄...")
-            
-            # gpt-transcribe 只支援 json / text；srt 需要真實時間戳，
-            # 只有 gemini-3.5-transcribe 給得出來。
-            if args.format == "srt":
-                print(
-                    "錯誤：OpenAI 的轉錄模型不回傳時間戳，無法直接產生 SRT。\n"
-                    "      請改用 gemini-3.5-transcribe（詞級時間戳＋講者標記）。"
-                )
-                sys.exit(1)
+        print(f"開始轉錄（{args.model}）...", file=sys.stderr)
+        result = cli_transcribe.transcribe(
+            args.audio_file,
+            model=args.model,
+            language=args.language,
+            output_format=args.format,
+            keywords=args.keywords,
+        )
+    except KeyboardInterrupt:
+        print("轉錄已中斷", file=sys.stderr)
+        return 130
+    except Exception as exc:  # TranscriptionError、金鑰缺失、格式不支援……
+        print(f"轉錄失敗: {exc}", file=sys.stderr)
+        return 1
 
-            transcript = client.audio.transcriptions.create(
-                model=args.model,
-                file=audio_file,
-                language=args.language,
-                response_format="text"
-            )
+    if args.format == "markdown":
+        result = cli_transcribe.as_markdown(result)
+    elif not result.endswith("\n"):
+        result += "\n"
 
-            # response_format="text" 時 SDK 直接回傳字串，沒有 .text 屬性
-            text = transcript if isinstance(transcript, str) else getattr(transcript, "text", str(transcript))
-
-            print("轉錄結果:")
-            if args.format == "markdown":
-                print(f"# 語音轉錄結果\n\n{text}\n")
-            else:
-                print(text)
-                
-    except Exception as e:
-        print(f"轉錄失敗: {e}")
-        sys.exit(1)
+    try:
+        if args.output:
+            _write_output(args.output, result)
+            print(f"已寫入: {args.output}", file=sys.stderr)
+        else:
+            sys.stdout.write(result)
+            sys.stdout.flush()
+    except OSError as exc:
+        print(f"寫入失敗: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main() 
+    sys.exit(main())
