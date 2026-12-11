@@ -6,7 +6,7 @@ Batch Audio Processing System
 ## 功能特色
 
 - 🎵 **批次音訊處理**: 支援多種音訊格式 (MP3, WAV, M4A, AAC 等)
-- 🗣️ **語音轉錄**: 使用 OpenAI Whisper API 進行高品質轉錄
+- 🗣️ **語音轉錄**: 使用 OpenAI 或 Gemini 進行錄音轉錄
 - 🤖 **智能摘要**: 使用 Google Gemini 生成結構化摘要
 - 📄 **文件生成**: 支援 Markdown 和 DOCX 格式輸出
 - 🔄 **錯誤恢復**: 智能重試機制和錯誤處理
@@ -59,12 +59,12 @@ result = process_file_simple("/path/to/audio.mp3")
 
 ```python
 from batch_audio_processing import BatchProcessor, ProcessingConfig
+from batch_audio_processing.core.models import OutputFormat, TranscriptionModel
 
 # 創建自訂配置
 config = ProcessingConfig(
-    transcription_model="gpt-4o-transcribe",
-    summary_model="gemini-2.5-pro-preview-06-05",
-    output_format="markdown",
+    transcription_model=TranscriptionModel.GEMINI,
+    output_format=OutputFormat.MARKDOWN,
     max_workers=4,
     retry_attempts=3
 )
@@ -83,8 +83,7 @@ processor = BatchProcessor(config_file="config.json")
 配置檔案範例 (`config.json`):
 ```json
 {
-    "transcription_model": "gpt-4o-transcribe",
-    "summary_model": "gemini-2.5-pro-preview-06-05",
+    "transcription_model": "gemini-transcribe-1",
     "output_format": "markdown",
     "max_workers": 2,
     "retry_attempts": 3,

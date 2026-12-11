@@ -15,9 +15,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from audio2text.gpt4o_stt import transcribe_audio_gpt4o
+import stt_ui
 from gemini_utils import call_gemini_api
-from utils import check_file_constraints, split_large_audio
+from model_config import GEMINI_REFINE_CHEAP
 
 # Optional imports
 try:
@@ -36,19 +36,26 @@ st.set_page_config(
 )
 
 st.title("🎵 Multi-File Audio Processor")
-st.markdown("### Batch process audio files with GPT-4o transcription and Gemini 2.5 Pro summarization")
+st.markdown("### Batch process audio files with OpenAI or Gemini transcription and Gemini summarization")
 st.markdown("---")
 
-# Check API keys
-if not os.getenv("OPENAI_API_KEY"):
-    st.error("⚠️ OPENAI_API_KEY not found in environment. Please set it in .env file.")
+# Check API keys. Each transcription model needs its own provider's key:
+# OpenAI models use OPENAI_API_KEY, Gemini models use GOOGLE_API_KEY.
+AVAILABLE_TRANSCRIBE_MODELS = [
+    m for m in stt_ui.TRANSCRIBE_MODELS if stt_ui.env_api_key(m)
+]
+if not AVAILABLE_TRANSCRIBE_MODELS:
+    st.error(
+        "⚠️ No transcription API key found. Set OPENAI_API_KEY and/or "
+        "GOOGLE_API_KEY in the .env file."
+    )
     st.stop()
 
-if not os.getenv("GOOGLE_API_KEY"):
-    st.warning("⚠️ GOOGLE_API_KEY not found. Summary generation will be disabled.")
-    has_gemini = False
-else:
-    has_gemini = True
+has_gemini = bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
+if not has_gemini:
+    st.warning("⚠️ GOOGLE_API_KEY not found. Gemini transcription and summary generation are disabled.")
+if not os.getenv("OPENAI_API_KEY"):
+    st.warning("⚠️ OPENAI_API_KEY not found. OpenAI transcription is disabled.")
 
 if 'processed_files' not in st.session_state:
     st.session_state.processed_files = []
@@ -71,7 +78,7 @@ def find_audio_files(directory):
     
     return sorted(audio_files)
 
-def process_single_file(file_path, model="gpt-transcribe", summary_prompt=None, max_retries=3, has_gemini=True):
+def process_single_file(file_path, model=stt_ui.OPENAI_TRANSCRIBE, summary_prompt=None, max_retries=3, has_gemini=True):
     """Process a single audio file through transcription and summarization with retry logic"""
     result = {
         'file_path': file_path,
@@ -83,67 +90,44 @@ def process_single_file(file_path, model="gpt-transcribe", summary_prompt=None, 
         'processing_time': 0,
         'retries': 0
     }
-    
+
     start_time = time.time()
-    
+
     for retry in range(max_retries):
         try:
-            # Check file constraints
-            constraint_ok, constraint_msg = check_file_constraints(file_path)
-            
-            # Get file size for splitting decision
-            file_size = os.path.getsize(file_path) / (1024 * 1024)  # MB
-            size_ok = file_size <= 25  # 25MB limit
-            duration_ok = True  # We'll let split_large_audio handle duration
-            
-            if not size_ok or not duration_ok:
-                # Split large files
-                with tempfile.TemporaryDirectory() as temp_dir:
-                    segments = split_large_audio(file_path, temp_dir)
-                    transcriptions = []
-                    
-                    for i, segment in enumerate(segments):
-                        st.write(f"Processing segment {i+1}/{len(segments)} of {os.path.basename(file_path)}")
-                        segment_transcription = transcribe_audio_gpt4o(
-                            segment, 
-                            api_key=os.getenv("OPENAI_API_KEY"),
-                            model=model
-                        )
-                        if segment_transcription:
-                            transcriptions.append(segment_transcription)
-                    
-                    result['transcription'] = "\n\n".join(transcriptions)
-            else:
-                # Process normally
-                result['transcription'] = transcribe_audio_gpt4o(
-                    file_path,
-                    api_key=os.getenv("OPENAI_API_KEY"),
-                    model=model
-                )
-        
+            # The whole file goes to the shared adapter, which splits oversized
+            # OpenAI uploads itself. The API key is the selected model's own
+            # provider key, read from the environment.
+            result['transcription'], _ = stt_ui.transcribe_for_ui(
+                file_path,
+                model=model,
+                output_format="text",
+                api_key=stt_ui.env_api_key(model),
+            )
+
             if result['transcription']:
                 # Generate summary if prompt provided
                 if summary_prompt and has_gemini:
                     summary_text = f"{summary_prompt}\n\nTranscription:\n{result['transcription']}"
-                    result['summary'] = call_gemini_api(summary_text, model="gemini-3.5-flash-lite")
-                
+                    result['summary'] = call_gemini_api(summary_text, model=GEMINI_REFINE_CHEAP)
+
                 result['status'] = 'completed'
                 break  # Success, exit retry loop
             else:
                 result['status'] = 'failed'
                 result['error'] = 'Transcription failed'
-            
+
         except Exception as e:
             result['error'] = str(e)
             result['retries'] = retry + 1
-            
+
             if retry < max_retries - 1:
                 # Wait before retry (exponential backoff)
                 wait_time = 2 ** retry
                 time.sleep(wait_time)
             else:
                 result['status'] = 'failed'
-    
+
     result['processing_time'] = time.time() - start_time
     return result
 
@@ -151,7 +135,7 @@ def markdown_to_docx(markdown_text, title="Document"):
     """Convert markdown text to Word document"""
     if not HAS_DOCX:
         return None
-        
+
     doc = Document()
     doc.add_heading(title, 0)
     
@@ -285,11 +269,13 @@ with col1:
     
     model = st.selectbox(
         "Select transcription model:",
-        ["gpt-transcribe", "gemini-3.5-transcribe"],
-        index=0
+        AVAILABLE_TRANSCRIBE_MODELS,
+        index=0,
+        format_func=stt_ui.model_label,
+        help="Only models whose provider API key is set in the environment are listed."
     )
-    
-    use_summary = st.checkbox("Generate summaries with Gemini 2.5 Pro", value=True, disabled=not has_gemini)
+
+    use_summary = st.checkbox("Generate summaries with Gemini", value=has_gemini, disabled=not has_gemini)
     
     summary_prompt = ""
     if use_summary:
@@ -591,7 +577,7 @@ with st.sidebar:
        - Or specify a folder path to process all audio files recursively
     
     2. **Configure settings:**
-       - Choose transcription model (GPT-4o or GPT-4o-mini)
+       - Choose transcription model (OpenAI or Gemini)
        - Enable/disable summary generation
        - Customize summary prompt if needed
     
@@ -605,6 +591,7 @@ with st.sidebar:
        - Downloads as ZIP archive with .txt, .md, and .docx formats
     
     ### Features:
+    - ✅ OpenAI or Gemini transcription (each with its own API key)
     - ✅ Automatic file splitting for large audio
     - ✅ Recursive folder scanning
     - ✅ Parallel processing
@@ -621,6 +608,6 @@ with st.sidebar:
     - AAC, OGG, WMA, OPUS, WebM
     
     ### File limits:
-    - Max 25MB per file (auto-split if larger)
-    - Files split into 5-minute segments
+    - OpenAI: 25MB per request (larger files are split automatically)
+    - Gemini: whole file in one request
     """)

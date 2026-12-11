@@ -20,27 +20,27 @@ load_dotenv()
 # Add parent directory to path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from audio2text.gpt4o_stt import transcribe_audio_gpt4o
-from gemini_utils import call_gemini_api
-from utils import check_file_constraints, split_large_audio
-from docx import Document
-from markdown2 import markdown
-from bs4 import BeautifulSoup
-import tempfile
-import shutil
+import cli_transcribe
+from cli_transcribe import DEFAULT_MODEL
+from model_config import GEMINI_REFINE_CHEAP
 
 class BatchProcessor:
-    def __init__(self, model="gpt-transcribe", output_format="markdown", max_workers=2):
-        self.model = model
+    def __init__(self, model=DEFAULT_MODEL, output_format="markdown", max_workers=2,
+                 needs_summary=False):
+        self.model = cli_transcribe.resolve_model(model)
         self.output_format = output_format
         self.max_workers = max_workers
         self.results = {}
         
-        # Check API keys
-        if not os.getenv("OPENAI_API_KEY"):
-            raise ValueError("OPENAI_API_KEY not found in environment")
-        if not os.getenv("GOOGLE_API_KEY"):
-            raise ValueError("GOOGLE_API_KEY not found in environment")
+        problem = cli_transcribe.format_error(self.model, output_format)
+        if problem:
+            raise ValueError(problem)
+
+        # Only the selected transcription provider's key is required;
+        # the Google key is additionally needed when a Gemini summary is requested.
+        self.api_key = cli_transcribe.require_api_key(self.model)
+        if needs_summary and not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
+            raise ValueError("GOOGLE_API_KEY not found in environment (needed for --summary)")
     
     def find_audio_files(self, path):
         """Find all audio files in path (file or directory)"""
@@ -73,43 +73,21 @@ class BatchProcessor:
         start_time = time.time()
         
         try:
-            # Check file constraints
-            size_ok, duration_ok, file_size, duration = check_file_constraints(file_path)
-            
-            if not size_ok or not duration_ok:
-                # Split large files
-                print(f"  Splitting large file: {os.path.basename(file_path)}")
-                with tempfile.TemporaryDirectory() as temp_dir:
-                    segments = split_large_audio(file_path, temp_dir)
-                    transcriptions = []
-                    
-                    for i, segment in enumerate(segments):
-                        print(f"    Processing segment {i+1}/{len(segments)}")
-                        segment_transcription = transcribe_audio_gpt4o(
-                            segment,
-                            api_key=os.getenv("OPENAI_API_KEY"),
-                            model=self.model,
-                            output_format=self.output_format if self.output_format in ['text', 'srt'] else 'text'
-                        )
-                        if segment_transcription:
-                            transcriptions.append(segment_transcription)
-                    
-                    result['transcription'] = "\n\n".join(transcriptions)
-            else:
-                # Process normally
-                result['transcription'] = transcribe_audio_gpt4o(
-                    file_path,
-                    api_key=os.getenv("OPENAI_API_KEY"),
-                    model=self.model,
-                    output_format=self.output_format if self.output_format in ['text', 'srt'] else 'text'
-                )
+            # Large-file splitting is handled by the shared transcription API
+            result['transcription'] = cli_transcribe.transcribe(
+                file_path,
+                model=self.model,
+                output_format='srt' if self.output_format == 'srt' else 'text',
+                api_key=self.api_key,
+            )
             
             if result['transcription']:
                 # Generate summary if prompt provided
                 if summary_prompt:
                     print(f"  Generating summary...")
                     summary_text = f"{summary_prompt}\n\nTranscription:\n{result['transcription']}"
-                    result['summary'] = call_gemini_api(summary_text, model="gemini-3.5-flash-lite")
+                    from gemini_utils import call_gemini_api
+                    result['summary'] = call_gemini_api(summary_text, model=GEMINI_REFINE_CHEAP)
                 
                 result['status'] = 'completed'
             else:
@@ -179,6 +157,7 @@ class BatchProcessor:
         print(f"❌ Failed: {failed}")
         print(f"📊 Total processing time: {sum(r.get('processing_time', 0) for r in self.results.values()):.1f}s")
         print(f"\n📁 Results saved to: {output_dir}")
+        return failed == 0
     
     def save_result(self, result, output_dir):
         """Save individual result files"""
@@ -203,6 +182,10 @@ class BatchProcessor:
     
     def markdown_to_docx(self, markdown_text, title):
         """Convert markdown to Word document"""
+        from docx import Document
+        from markdown2 import markdown
+        from bs4 import BeautifulSoup
+
         doc = Document()
         doc.add_heading(title, 0)
         
@@ -278,7 +261,7 @@ Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Batch process audio files with GPT-4o transcription and Gemini summarization",
+        description="Batch process audio files with OpenAI or Gemini transcription and Gemini summarization",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -288,8 +271,8 @@ Examples:
   # Process entire folder
   python batch_processor_cli.py /path/to/audio/folder
   
-  # With custom model and format
-  python batch_processor_cli.py folder/ --model gpt-transcribe --format srt
+  # With custom model and format (SRT needs the Gemini transcription model)
+  python batch_processor_cli.py folder/ --model gpt-transcribe --format markdown
   
   # With summary generation
   python batch_processor_cli.py folder/ --summary "Provide key points from this meeting"
@@ -300,9 +283,9 @@ Examples:
     )
     
     parser.add_argument('input', help='Audio file or directory path')
-    parser.add_argument('--model', default='gpt-transcribe',
-                        choices=['gpt-transcribe', 'gemini-3.5-transcribe'],
-                        help='Transcription model (default: gpt-transcribe)')
+    parser.add_argument('--model', default=DEFAULT_MODEL,
+                        type=cli_transcribe.model_argument,
+                        help=cli_transcribe.model_help())
     parser.add_argument('--format', default='text',
                         choices=['text', 'srt', 'markdown'],
                         help='Output format (default: text)')
@@ -318,11 +301,11 @@ Examples:
         processor = BatchProcessor(
             model=args.model,
             output_format=args.format,
-            max_workers=args.workers
+            max_workers=args.workers,
+            needs_summary=bool(args.summary)
         )
     except ValueError as e:
-        print(f"Error: {e}")
-        print("Please set required API keys in .env file")
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     
     # Find audio files
@@ -332,12 +315,14 @@ Examples:
         print(f"No audio files found in: {args.input}")
         sys.exit(1)
     
-    # Process batch
-    processor.process_batch(
+    # Process batch; exit non-zero when any file failed
+    all_succeeded = processor.process_batch(
         audio_files,
         summary_prompt=args.summary,
         output_dir=args.output
     )
+    if not all_succeeded:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

@@ -27,6 +27,7 @@ from model_config import (
     GEMINI_REFINE_CHEAP,
     GEMINI_TRANSCRIBE,
     OPENAI_TRANSCRIBE,
+    upgrade_legacy_model,
 )
 
 # 設定日誌
@@ -37,6 +38,19 @@ class TranscriptionModel(Enum):
     """支援的轉錄模型（實際 id 見 model_config.py）"""
     OPENAI = OPENAI_TRANSCRIBE
     GEMINI = GEMINI_TRANSCRIBE
+
+    @classmethod
+    def _missing_(cls, value):
+        """舊設定檔、環境變數或指令裡的舊模型名稱先升級再比對。"""
+        if isinstance(value, str):
+            name = value.strip()
+            if name.startswith("models/"):
+                name = name[len("models/"):]
+            upgraded = upgrade_legacy_model(name)
+            for member in cls:
+                if member.value == upgraded:
+                    return member
+        return None
 
 
 class OutputFormat(Enum):

@@ -59,7 +59,12 @@ from .services.document_generator import DocumentGenerator
 from .services.processing_orchestrator import ProcessingOrchestrator
 
 # 主要入口點
-from .batch_processor import BatchProcessor
+from .batch_processor import (
+    BatchProcessor,
+    create_batch_processor,
+    process_folder_simple,
+    process_file_simple
+)
 
 __all__ = [
     # 版本資訊
@@ -94,5 +99,8 @@ __all__ = [
     "ProcessingOrchestrator",
     
     # 主要處理器
-    "BatchProcessor"
+    "BatchProcessor",
+    "create_batch_processor",
+    "process_folder_simple",
+    "process_file_simple"
 ]

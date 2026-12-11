@@ -128,9 +128,10 @@ class ConfigLoader:
         # 轉錄設定
         parser.add_argument(
             '--model',
-            type=str,
-            choices=[model.value for model in TranscriptionModel],
-            help='轉錄模型選擇'
+            # 舊模型名稱先升級成現行模型再驗證，不用 choices 擋掉
+            type=lambda value: TranscriptionModel(value).value,
+            metavar='{' + ','.join(model.value for model in TranscriptionModel) + '}',
+            help='轉錄模型選擇（舊名稱會自動對應到現行模型）'
         )
         
         parser.add_argument(

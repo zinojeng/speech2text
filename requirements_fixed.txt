@@ -1,10 +1,13 @@
 # Core dependencies
 elevenlabs>=0.2.27
-openai>=1.12.0
+# transcription.py：gpt-transcribe 的 keywords[] / languages[]（2.26.0 起實測過）
+openai>=2.26.0
 gradio>=4.19.2
 python-dotenv>=1.0.1
 requests>=2.31.0
-google-generativeai>=0.5.0
+# google-generativeai 已停止支援，改用 google-genai
+# transcription.py 需要 GenerateContentConfig.audio_transcription_config
+google-genai>=2.34.0
 # markitdown>=0.1.1  # 暫時移除，因為與 numpy 版本衝突
 tiktoken>=0.5.1
 

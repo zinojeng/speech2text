@@ -56,7 +56,9 @@ class BatchProcessor:
             self.config = config
         elif config_file and Path(config_file).exists():
             config_loader = ConfigLoader()
-            self.config = config_loader.load_config(config_file)
+            self.config = config_loader.create_config_from_dict(
+                config_loader.load_from_file(config_file) or {}
+            )
         else:
             self.config = ProcessingConfig()
         
@@ -150,19 +152,12 @@ class BatchProcessor:
                     'total_files': 0
                 }
             
-            # 初始化進度追蹤
-            batch_id = f"batch_{folder_path.name}_{int(os.path.getmtime(folder_path))}"
-            self.progress_tracker = create_progress_tracker(batch_id)
-            
             # 處理檔案
-            result = self.orchestrator.process_batch(
-                discovery_result,
-                str(output_path),
-                self.progress_tracker
-            )
+            batch_id = f"batch_{folder_path.name}_{int(os.path.getmtime(folder_path))}"
+            result = self._run_batch(discovery_result, output_path, batch_id)
             
             # 生成最終報告
-            final_report = self._generate_final_report(result, discovery_result)
+            final_report = self._generate_final_report(result, discovery_result, output_path)
             
             # 匯出報告
             report_file = output_path / "processing_report.json"
@@ -226,18 +221,10 @@ class BatchProcessor:
                 matched_pairs={str(file_path): agenda_file} if agenda_file else {}
             )
             
-            # 初始化進度追蹤
-            batch_id = f"single_{file_path.stem}"
-            self.progress_tracker = create_progress_tracker(batch_id)
-            
             # 處理檔案
-            result = self.orchestrator.process_batch(
-                discovery_result,
-                str(output_path),
-                self.progress_tracker
-            )
+            result = self._run_batch(discovery_result, output_path, f"single_{file_path.stem}")
             
-            return result
+            return self._generate_final_report(result, discovery_result, output_path)
             
         except Exception as e:
             error_info = self.error_handler.handle_error(e, {
@@ -258,20 +245,77 @@ class BatchProcessor:
                 self.progress_tracker.finish_batch()
             self.logging_system.cleanup()
     
-    def _generate_final_report(self, processing_result: Dict[str, Any],
-                             discovery_result) -> Dict[str, Any]:
+    def _run_batch(self, discovery_result, output_path: Path, batch_id: str):
+        """把檔案發現結果交給編排器處理，文件寫到 output_path"""
+        file_infos = self.file_discovery.create_file_info_list(discovery_result)
+
+        # 無法辨識的檔案不會進編排器，直接記為失敗，不讓它無聲消失
+        known_paths = {info.audio_path for info in file_infos}
+        rejected = [path for path in discovery_result.audio_files
+                    if str(Path(path)) not in known_paths]
+
+        # 初始化進度追蹤
+        self.progress_tracker = create_progress_tracker(batch_id)
+        self.progress_tracker.initialize_batch(
+            len(file_infos), [info.audio_name for info in file_infos]
+        )
+
+        if self.config.enable_combined_output:
+            result = self.orchestrator.process_batch_with_combined_output(
+                file_infos, str(output_path)
+            )
+        else:
+            result = self.orchestrator.process_batch(file_infos, str(output_path))
+
+        # 結果順序不一定等於輸入順序（並行處理），用路徑對回任務
+        task_ids = {info.audio_path: f"task_{i}" for i, info in enumerate(file_infos)}
+        for file_result in result.results:
+            task_id = task_ids.get(file_result.file_info.audio_path)
+            if task_id:
+                self.progress_tracker.complete_task(
+                    task_id, file_result.success, file_result.error
+                )
+
+        return result, rejected
+
+    def _generate_final_report(self, batch, discovery_result,
+                             output_path: Path) -> Dict[str, Any]:
         """生成最終處理報告"""
+        processing_result, rejected = batch
+
+        files_processed = []
+        for file_result in processing_result.results:
+            entry = file_result.get_processing_summary()
+            entry['audio_path'] = file_result.file_info.audio_path
+            entry['documents'] = dict(file_result.documents)
+            files_processed.append(entry)
+
+        for path in rejected:
+            files_processed.append({
+                'file_name': Path(path).stem,
+                'audio_path': str(path),
+                'success': False,
+                'documents': {},
+                'error': f"不支援或無法讀取的音訊檔案: {path}"
+            })
+
+        total_files = len(discovery_result.audio_files)
+        failed_files = processing_result.failed_files + len(rejected)
+
         return {
-            'success': True,
-            'total_files': len(discovery_result.audio_files),
-            'processed_files': processing_result.get('successful_files', 0),
-            'failed_files': processing_result.get('failed_files', 0),
-            'skipped_files': processing_result.get('skipped_files', 0),
+            'success': failed_files == 0,
+            'total_files': total_files,
+            'processed_files': processing_result.successful_files,
+            'failed_files': failed_files,
+            'skipped_files': len(discovery_result.skipped_files),
             'total_size_mb': discovery_result.total_size_mb,
-            'processing_time_seconds': processing_result.get('total_time', 0),
-            'success_rate': processing_result.get('success_rate', 0),
+            'processing_time_seconds': processing_result.total_processing_time,
+            'success_rate': (processing_result.successful_files / total_files
+                             if total_files else 0.0),
+            'output_dir': str(output_path),
+            'report_path': processing_result.report_path,
             'error_summary': self.error_handler.get_error_summary(),
-            'files_processed': processing_result.get('results', [])
+            'files_processed': files_processed
         }
     
     def get_config(self) -> ProcessingConfig:

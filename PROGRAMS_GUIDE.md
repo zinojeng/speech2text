@@ -22,7 +22,7 @@
 
 ### 主要功能
 - 自動搜索並處理資料夾中的所有音訊檔案
-- 使用 OpenAI GPT-4o 進行高品質語音轉錄
+- 使用 OpenAI 或 Gemini 進行語音轉錄
 - 自動分割大型音訊檔案（>25MB 或 >5分鐘）
 - 使用 Gemini-2.5-pro 進行內容摘要
 - 批次生成 Word 文件報告
@@ -33,14 +33,14 @@
 
 ### 使用方式
 ```bash
-# 基本使用（預設使用 gpt-4o-mini-transcribe）
+# 基本使用（預設使用 gpt-transcribe）
 python batch_audio_processor.py
 
 # 指定資料夾
 python batch_audio_processor.py "/path/to/audio/folder"
 
 # 指定模型
-python batch_audio_processor.py "/path/to/folder" gpt-4o-transcribe
+python batch_audio_processor.py "/path/to/folder" gemini-transcribe-1
 ```
 
 ### 特殊功能
@@ -49,8 +49,7 @@ python batch_audio_processor.py "/path/to/folder" gpt-4o-transcribe
 - **批次報告**：生成 `processing_report.docx` 統計處理結果
 
 ### 注意事項
-- 需要設定 `OPENAI_API_KEY` 和 `GOOGLE_API_KEY`
-- 已修改為使用 Gemini-2.5-pro（API key 已內建）
+- OpenAI 轉錄使用 `OPENAI_API_KEY`；Google 轉錄及摘要使用 Google API 金鑰。
 
 ---
 

@@ -6,7 +6,7 @@ Smart Batch Audio Processor with Skip Functionality
 此程式用於自動化處理音訊檔案，包含：
 1. 遞歸搜索資料夾和子資料夾中的音訊檔案
 2. 智能跳過已處理的檔案（檢查同名轉錄檔案）
-3. 使用 GPT-4o 進行語音轉錄
+3. 依所選模型用 OpenAI 或 Gemini 進行語音轉錄（共用 API transcription.transcribe_file）
 4. 支援多種輸出格式 (text, srt, markdown)
 5. 可選的 Word 文件輸出
 
@@ -16,6 +16,7 @@ Smart Batch Audio Processor with Skip Functionality
 選項:
     --model MODEL        轉錄模型 (預設: gpt-transcribe)
     --format FORMAT      輸出格式: text, srt, markdown (預設: text)
+                         srt 需要真實時間戳，只有 Gemini 轉錄模型支援
     --force             強制重新處理所有檔案（忽略已存在的轉錄）
     --docx              同時產生 Word 文件
     --combined          合併所有轉錄到單一檔案
@@ -31,21 +32,8 @@ from datetime import datetime
 import time
 import json
 
-# 延遲載入大型模組
-def lazy_imports():
-    global OpenAI, split_large_audio, check_file_size, AudioSegment, load_dotenv
-    from dotenv import load_dotenv
-    from openai import OpenAI
-    from utils import split_large_audio, check_file_size
-    from pydub import AudioSegment
-    return load_dotenv
-
-# 初始化時載入
-OpenAI = None
-split_large_audio = None
-check_file_size = None
-AudioSegment = None
-load_dotenv = None
+import cli_transcribe
+from cli_transcribe import DEFAULT_MODEL
 
 # 設定日誌
 def setup_logging(log_file: str = None):
@@ -75,7 +63,7 @@ TRANSCRIPT_FORMATS = ['.txt', '.srt', '.md']
 class SmartBatchProcessor:
     """智慧批次音訊處理器"""
     
-    def __init__(self, model: str = "gpt-transcribe", 
+    def __init__(self, model: str = DEFAULT_MODEL,
                  output_format: str = "text",
                  force_reprocess: bool = False,
                  generate_docx: bool = False,
@@ -90,14 +78,16 @@ class SmartBatchProcessor:
             generate_docx: 是否生成 Word 文件
             combined_output: 是否合併所有輸出到單一檔案
         """
-        # 延遲載入模組
-        global load_dotenv
-        load_dotenv_func = lazy_imports()
-        load_dotenv_func()
-        
+        cli_transcribe.load_env()
+
+        # 先驗證模型與格式，再建立日誌檔（參數錯誤時不留下空的 log）
+        self.transcribe_model = cli_transcribe.resolve_model(model)
+        problem = cli_transcribe.format_error(self.transcribe_model, output_format)
+        if problem:
+            raise ValueError(problem)
+        self.transcribe_api_key = cli_transcribe.require_api_key(self.transcribe_model)
+
         self.logger = setup_logging()
-        self.openai_client = None
-        self.transcribe_model = model
         self.output_format = output_format
         self.force_reprocess = force_reprocess
         self.generate_docx = generate_docx
@@ -114,14 +104,12 @@ class SmartBatchProcessor:
         }
     
     def setup_apis(self):
-        """設定 API 客戶端"""
-        openai_key = os.getenv('OPENAI_API_KEY')
-        if not openai_key:
-            raise ValueError("請在 .env 檔案中設定 OPENAI_API_KEY")
-        
-        self.openai_client = OpenAI(api_key=openai_key)
-        self.logger.info(f"OpenAI API 設定完成，使用模型: {self.transcribe_model}")
-    
+        """確認轉錄金鑰（只要求所選模型那一家的金鑰）"""
+        self.logger.info(
+            f"轉錄 API 設定完成，使用模型: {self.transcribe_model} "
+            f"({cli_transcribe.provider_for(self.transcribe_model)})"
+        )
+
     def get_output_extension(self) -> str:
         """取得輸出檔案副檔名"""
         format_map = {
@@ -216,74 +204,27 @@ class SmartBatchProcessor:
     
     def transcribe_audio(self, audio_path: str) -> Optional[str]:
         """
-        使用 GPT-4o 轉錄音訊檔案
-        
+        轉錄音訊檔案（依模型分派到 OpenAI 或 Gemini）
+
         Args:
             audio_path: 音訊檔案路徑
-            
+
         Returns:
-            轉錄文字或 None
+            轉錄文字（srt 格式時為 SRT 內容）或 None
         """
         try:
             self.logger.info(f"開始轉錄: {Path(audio_path).name}")
-            
-            # 檢查檔案大小
-            if check_file_size(audio_path):
-                self.logger.info(f"檔案較大，進行分割處理")
-                segments = split_large_audio(audio_path)
-                
-                if not segments:
-                    self.logger.error("音訊分割失敗")
-                    return None
-                
-                # 轉錄每個片段
-                full_transcript = ""
-                for i, segment_path in enumerate(segments):
-                    self.logger.info(f"轉錄片段 {i+1}/{len(segments)}")
-                    
-                    try:
-                        with open(segment_path, "rb") as audio_file:
-                            response = self.openai_client.audio.transcriptions.create(
-                                model=self.transcribe_model.replace('-transcribe', ''),
-                                file=audio_file,
-                                response_format=self.output_format if self.output_format in ['text', 'srt'] else 'text'
-                            )
-                        
-                        if self.output_format == 'srt':
-                            full_transcript += response + "\n\n"
-                        else:
-                            full_transcript += response + " "
-                        
-                        # 清理臨時檔案
-                        if os.path.exists(segment_path):
-                            os.remove(segment_path)
-                    
-                    except Exception as e:
-                        self.logger.error(f"片段 {i+1} 轉錄失敗: {e}")
-                        if os.path.exists(segment_path):
-                            os.remove(segment_path)
-                        continue
-                    
-                    # 避免 API 限制
-                    time.sleep(2)
-                
-                return full_transcript.strip() if full_transcript else None
-            
-            else:
-                # 直接轉錄
-                with open(audio_path, "rb") as audio_file:
-                    response = self.openai_client.audio.transcriptions.create(
-                        model=self.transcribe_model.replace('-transcribe', ''),
-                        file=audio_file,
-                        response_format=self.output_format if self.output_format in ['text', 'srt'] else 'text'
-                    )
-                
-                return response
-        
+            return cli_transcribe.transcribe(
+                audio_path,
+                model=self.transcribe_model,
+                output_format='srt' if self.output_format == 'srt' else 'text',
+                api_key=self.transcribe_api_key,
+            )
+
         except Exception as e:
             self.logger.error(f"轉錄失敗 {audio_path}: {e}")
             return None
-    
+
     def save_transcript(self, transcript: str, audio_path: str) -> bool:
         """
         儲存轉錄結果
@@ -366,20 +307,11 @@ class SmartBatchProcessor:
         try:
             with open(output_path, 'w', encoding='utf-8') as f:
                 if self.output_format == 'srt':
-                    # SRT 格式需要重新編號
-                    srt_index = 1
-                    for audio_file, transcript in transcripts.items():
-                        f.write(f"# {Path(audio_file).name}\n\n")
-                        
-                        # 重新編號 SRT 條目
-                        lines = transcript.split('\n')
-                        for line in lines:
-                            if line.strip().isdigit():
-                                f.write(f"{srt_index}\n")
-                                srt_index += 1
-                            else:
-                                f.write(f"{line}\n")
-                        f.write("\n\n")
+                    # SRT 格式：接成一份標準 SRT（連續時間軸與編號，不加檔名註解）
+                    f.write(cli_transcribe.merge_srt(
+                        (transcript, cli_transcribe.audio_duration_seconds(audio_file))
+                        for audio_file, transcript in transcripts.items()
+                    ))
                 
                 else:
                     # Text 或 Markdown 格式
@@ -563,9 +495,9 @@ def main():
     )
     
     parser.add_argument('folder', help='要處理的資料夾路徑')
-    parser.add_argument('--model', default='gpt-transcribe',
-                        choices=['gpt-transcribe', 'gemini-3.5-transcribe'],
-                        help='轉錄模型 (預設: gpt-transcribe)')
+    parser.add_argument('--model', default=DEFAULT_MODEL,
+                        type=cli_transcribe.model_argument,
+                        help=cli_transcribe.model_help())
     parser.add_argument('--format', default='text',
                         choices=['text', 'srt', 'markdown'],
                         help='輸出格式 (預設: text)')
@@ -578,25 +510,33 @@ def main():
     
     args = parser.parse_args()
     
-    # 建立處理器
-    processor = SmartBatchProcessor(
-        model=args.model,
-        output_format=args.format,
-        force_reprocess=args.force,
-        generate_docx=args.docx,
-        combined_output=args.combined
-    )
-    
+    # 建立處理器（模型、格式或金鑰有問題時在這裡就失敗）
+    try:
+        processor = SmartBatchProcessor(
+            model=args.model,
+            output_format=args.format,
+            force_reprocess=args.force,
+            generate_docx=args.docx,
+            combined_output=args.combined
+        )
+    except ValueError as e:
+        print(f"錯誤: {e}", file=sys.stderr)
+        sys.exit(1)
+
     # 處理資料夾
     try:
-        processor.process_folder(args.folder)
+        stats = processor.process_folder(args.folder)
         processor.print_summary()
     except KeyboardInterrupt:
         print("\n處理已中斷")
         processor.print_summary()
         sys.exit(1)
     except Exception as e:
-        print(f"\n錯誤: {e}")
+        print(f"\n錯誤: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # 有檔案轉錄失敗時以非 0 結束
+    if stats.get('failed', 0) > 0:
         sys.exit(1)
 
 

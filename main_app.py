@@ -10,13 +10,13 @@ import subprocess
 # 第三方庫導入
 import streamlit as st
 from dotenv import load_dotenv
-from openai import OpenAI
-from pydub import AudioSegment
+
 
 # 本地模組導入
 from whisper_stt import get_model_description, transcribe_audio_whisper
 from elevenlabs_stt import transcribe_audio_elevenlabs
 from transcript_refiner import refine_transcript
+import stt_ui
 from markitdown_utils import (
     convert_file_to_markdown,
     extract_keywords, save_uploaded_file
@@ -94,13 +94,34 @@ TRANSCRIPTION_SERVICE_INFO = {
     - 支援 99 種語言
     - 提供說話者辨識功能
     """,
-    "OpenAI 2025 New": f"""
+    "OpenAI": f"""
     ### OpenAI 現行轉錄模型
-    - {OPENAI_TRANSCRIBE}：文字準確度最好，自動語言偵測
+    - {OPENAI_TRANSCRIBE}：自動語言偵測
     - 支援 keywords 專有名詞提示（藥名、縮寫）
     - 不回傳時間戳，SRT 時間軸為估算值
-    - 需要真實時間戳請改用 {GEMINI_TRANSCRIBE}
+    - 需要真實時間戳請改用 Gemini（{GEMINI_TRANSCRIBE}）
+    - 使用 OpenAI API 金鑰
+    """,
+    "Gemini": f"""
+    ### Google Gemini 轉錄模型
+    - {GEMINI_TRANSCRIBE}：回傳真實的詞級時間戳
+    - SRT 字幕請用這個服務，時間軸可直接對齊影片
+    - 整個音檔一次送出，不分段
+    - 使用 Google (Gemini) API 金鑰，不是 OpenAI 金鑰
     """
+}
+
+# 走共用 transcription.transcribe_file 的雲端轉錄服務 → 預設模型
+HOSTED_TRANSCRIBE_SERVICES = {
+    "OpenAI": OPENAI_TRANSCRIBE,
+    "Gemini": GEMINI_TRANSCRIBE,
+}
+
+# 介面輸出格式 → stt_ui 的格式代碼
+UI_OUTPUT_FORMATS = {
+    "純文字": "text",
+    "Markdown": "markdown",
+    "SRT (含時間戳)": "srt",
 }
 
 # 優化服務說明
@@ -135,6 +156,9 @@ SUPPORTED_FILE_TYPES = [
     "xlsx", "xls", "csv", "txt", "rtf", 
     "html", "htm", "md", "markdown"
 ]
+
+# Step 3 可上傳的音訊格式（OpenAI 與 Gemini 轉錄 API 都接受的格式）
+SUPPORTED_AUDIO_UPLOADS = ["mp3", "wav", "ogg", "m4a", "flac", "webm"]
 
 # 支援的影片格式
 SUPPORTED_VIDEO_FORMATS = ["mp4", "avi", "mkv", "mov", "webm", "flv", "wmv"]
@@ -373,114 +397,6 @@ def encode_image_to_base64(image_path: str) -> str:
     except Exception as e:
         logger.error(f"圖片編碼失敗: {str(e)}")
         return ""
-
-def generate_srt_from_json(json_responses, segment_duration=600, overlap_duration=30):
-    """
-    從 JSON 格式的轉錄結果生成 SRT 字幕
-    
-    Args:
-        json_responses: JSON 格式的轉錄回應列表
-        segment_duration: 每段音頻長度（秒）
-        overlap_duration: 重疊時長（秒）
-    
-    Returns:
-        SRT 格式的字幕文字
-    """
-    srt_content = []
-    subtitle_index = 1
-    
-    for segment_idx, response in enumerate(json_responses):
-        if not response:
-            continue
-            
-        # 計算此分段的時間偏移
-        segment_offset = max(0, segment_idx * segment_duration - overlap_duration if segment_idx > 0 else 0)
-        
-        # 檢查 JSON 回應是否包含 words 或 segments 信息
-        try:
-            if hasattr(response, 'words') and response.words:
-                # 如果有詳細的詞級時間戳
-                for word in response.words:
-                    start_time = segment_offset + word.start
-                    end_time = segment_offset + word.end
-                    
-                    start_srt = format_srt_time(start_time)
-                    end_srt = format_srt_time(end_time)
-                    
-                    srt_content.append(f"{subtitle_index}")
-                    srt_content.append(f"{start_srt} --> {end_srt}")
-                    srt_content.append(word.word.strip())
-                    srt_content.append("")
-                    subtitle_index += 1
-            
-            elif hasattr(response, 'segments') and response.segments:
-                # 如果有句級時間戳
-                for segment in response.segments:
-                    start_time = segment_offset + segment.start
-                    end_time = segment_offset + segment.end
-                    
-                    start_srt = format_srt_time(start_time)
-                    end_srt = format_srt_time(end_time)
-                    
-                    srt_content.append(f"{subtitle_index}")
-                    srt_content.append(f"{start_srt} --> {end_srt}")
-                    srt_content.append(segment.text.strip())
-                    srt_content.append("")
-                    subtitle_index += 1
-            
-            else:
-                # 如果沒有詳細時間戳，使用文字內容估算
-                text = response.text if hasattr(response, 'text') else str(response)
-                fallback_srt = generate_srt_format_fallback([text], segment_offset, segment_duration)
-                if fallback_srt:
-                    srt_content.extend(fallback_srt.split('\n'))
-                    subtitle_index += text.count('.') + 1
-                    
-        except Exception as e:
-            # 如果 JSON 解析失敗，回退到基本模式
-            logger.warning(f"JSON 解析失敗，使用回退模式: {e}")
-            text = response.text if hasattr(response, 'text') else str(response)
-            fallback_srt = generate_srt_format_fallback([text], segment_offset, segment_duration)
-            if fallback_srt:
-                srt_content.extend(fallback_srt.split('\n'))
-                subtitle_index += text.count('.') + 1
-    
-    return "\n".join(srt_content)
-
-def generate_srt_format_fallback(text_segments, segment_offset=0, segment_duration=600):
-    """
-    回退模式：將文字分段轉換為 SRT 字幕格式
-    """
-    srt_content = []
-    subtitle_index = 1
-    
-    for text in text_segments:
-        if not text or not text.strip():
-            continue
-            
-        # 將文字分割為句子
-        sentences = [s.strip() for s in text.split('.') if s.strip()]
-        sentence_duration = segment_duration / max(len(sentences), 1)
-        
-        for j, sentence in enumerate(sentences):
-            if not sentence:
-                continue
-                
-            subtitle_start = segment_offset + j * sentence_duration
-            subtitle_end = min(subtitle_start + sentence_duration, segment_offset + segment_duration)
-            
-            # 格式化時間
-            start_srt = format_srt_time(subtitle_start)
-            end_srt = format_srt_time(subtitle_end)
-            
-            # 添加 SRT 條目
-            srt_content.append(f"{subtitle_index}")
-            srt_content.append(f"{start_srt} --> {end_srt}")
-            srt_content.append(sentence + '.')
-            srt_content.append("")  # 空行分隔
-            subtitle_index += 1
-    
-    return "\n".join(srt_content)
 
 def format_srt_time(seconds):
     """將秒數轉換為 SRT 時間格式 (HH:MM:SS,mmm)"""
@@ -1360,7 +1276,7 @@ def main():
                 # 選擇轉錄服務
                 transcription_service = st.selectbox(
                     "選擇轉錄服務",
-                    options=["OpenAI 2025 New", "Whisper", "ElevenLabs"],
+                    options=["OpenAI", "Gemini", "Whisper", "ElevenLabs"],
                     index=0,
                     help="選擇要使用的語音轉文字服務"
                 )
@@ -1369,33 +1285,39 @@ def main():
                 st.markdown(TRANSCRIPTION_SERVICE_INFO[transcription_service])
                 
                 # 根據選擇的服務顯示對應的API金鑰輸入框
-                if transcription_service == "OpenAI 2025 New":
-                    # OpenAI API 金鑰
-                    openai_api_key = st.text_input(
-                        "OpenAI API 金鑰",
-                        type="password",
-                        value=st.session_state.get("openai_api_key", ""),
-                        help="用於 OpenAI 的語音轉文字服務"
+                if transcription_service in HOSTED_TRANSCRIBE_SERVICES:
+                    transcribe_model = HOSTED_TRANSCRIBE_SERVICES[transcription_service]
+                    is_gemini_stt = (
+                        stt_ui.provider_of(transcribe_model) == stt_ui.PROVIDER_GEMINI
                     )
-                    # 儲存到 session state
-                    st.session_state["openai_api_key"] = openai_api_key
-                    
-                    # 允許用戶選擇轉錄模型
-                    # 這個分支整段走 OpenAI client，只能列 OpenAI 的模型。
-                    # Gemini 轉錄（真實時間戳＋講者標記）走的是另一套
-                    # interactions API，目前只在 CLI 提供：
-                    #   python gpt4o_transcribe.py <audio> --model gemini-3.5-transcribe
-                    transcribe_model = st.radio(
-                        "選擇轉錄模型",
-                        options=[OPENAI_TRANSCRIBE],
-                        index=0,
-                        help=(
-                            f"{OPENAI_TRANSCRIBE}：文字準確度最好，但不回傳時間戳，"
-                            f"SRT 時間軸為估算值。需要真實時間戳與講者標記請用 CLI 的 "
-                            f"{GEMINI_TRANSCRIBE}。"
+
+                    # 金鑰跟著供應商走：OpenAI 與 Gemini 各用各的金鑰
+                    if is_gemini_stt:
+                        gemini_api_key = st.text_input(
+                            "Google (Gemini) API 金鑰（轉錄）",
+                            type="password",
+                            value=st.session_state.get("gemini_api_key", ""),
+                            help=(
+                                "用於 Gemini 語音轉文字，與優化設定的 Gemini 金鑰共用。"
+                                "留空則使用環境變數 GOOGLE_API_KEY / GEMINI_API_KEY"
+                            ),
                         )
-                    )
-                    st.session_state["openai_model"] = transcribe_model
+                        st.session_state["gemini_api_key"] = gemini_api_key
+                    else:
+                        openai_api_key = st.text_input(
+                            "OpenAI API 金鑰",
+                            type="password",
+                            value=st.session_state.get("openai_api_key", ""),
+                            help=(
+                                "用於 OpenAI 的語音轉文字服務。"
+                                "留空則使用環境變數 OPENAI_API_KEY"
+                            ),
+                        )
+                        # 儲存到 session state
+                        st.session_state["openai_api_key"] = openai_api_key
+
+                    st.caption(f"轉錄模型：`{transcribe_model}`")
+                    st.session_state["transcribe_model"] = transcribe_model
                     
                     # 語言設定
                     language_mode = st.radio(
@@ -1434,13 +1356,19 @@ def main():
                     # 輸出格式設定
                     output_format = st.radio(
                         "輸出格式",
-                        options=["純文字", "Markdown", "SRT (含時間戳)"],
+                        options=list(UI_OUTPUT_FORMATS.keys()),
                         index=0,
                         help=("純文字：標準轉錄文字；"
                              "Markdown：結構化格式；"
                              "SRT：字幕格式，含時間戳")
                     )
                     st.session_state["output_format"] = output_format
+
+                    if output_format == "SRT (含時間戳)":
+                        if is_gemini_stt:
+                            st.caption("SRT 使用 Gemini 回傳的真實時間戳。")
+                        else:
+                            st.warning(stt_ui.ESTIMATED_SRT_NOTICE)
                 
                 elif transcription_service == "ElevenLabs":
                     # ElevenLabs API 金鑰
@@ -1451,6 +1379,8 @@ def main():
                     )
                     # 儲存到 session state
                     st.session_state["elevenlabs_api_key"] = elevenlabs_api_key
+                    language_code = None
+                    st.session_state["output_format"] = "純文字"
                 
                 # Whisper 相關設定
                 elif transcription_service == "Whisper":
@@ -1461,6 +1391,7 @@ def main():
                     )
                     st.session_state["whisper_model"] = whisper_model
                     st.caption(get_model_description(whisper_model))
+                    st.session_state["output_format"] = "純文字"
                     
                     # 語言設定
                     language_mode = st.radio(
@@ -1618,7 +1549,7 @@ def main():
                 # 上傳檔案
                 uploaded_file = st.file_uploader(
                     "上傳音訊檔案",
-                    type=["mp3", "wav", "ogg", "m4a"]
+                    type=SUPPORTED_AUDIO_UPLOADS
                 )
                 use_converted = False
         else:
@@ -1626,7 +1557,7 @@ def main():
             # 上傳檔案
             uploaded_file = st.file_uploader(
                 "上傳音訊檔案",
-                type=["mp3", "wav", "ogg", "m4a"]
+                type=SUPPORTED_AUDIO_UPLOADS
             )
         
         # 只顯示轉錄按鈕
@@ -1652,6 +1583,8 @@ def main():
                         key="markdown_content"
                     )
             elif output_format == "SRT (含時間戳)":
+                if st.session_state.get("srt_is_estimated"):
+                    st.warning(f"⚠️ {stt_ui.ESTIMATED_SRT_NOTICE}")
                 # SRT 格式使用 code 區塊顯示
                 st.code(st.session_state.transcribed_text, language="srt")
                 
@@ -1703,40 +1636,48 @@ def main():
         
         if should_transcribe:
             # 從session state獲取API金鑰
-            openai_api_key = st.session_state.get("openai_api_key", "")
             elevenlabs_api_key = st.session_state.get("elevenlabs_api_key", "")
-            
-            if transcription_service == "OpenAI 2025 New" and not openai_api_key:
-                st.error("請提供 OpenAI API 金鑰")
-                return
-                
+            hosted_model = HOSTED_TRANSCRIBE_SERVICES.get(transcription_service)
+            hosted_api_key = None
+
+            if hosted_model:
+                # 依模型的供應商挑金鑰（介面輸入優先，其次環境變數）
+                hosted_api_key = stt_ui.resolve_api_key(
+                    hosted_model,
+                    openai_key=st.session_state.get("openai_api_key", ""),
+                    google_key=st.session_state.get("gemini_api_key", ""),
+                )
+                if not hosted_api_key:
+                    if stt_ui.provider_of(hosted_model) == stt_ui.PROVIDER_GEMINI:
+                        st.error("請提供 Google (Gemini) API 金鑰")
+                    else:
+                        st.error("請提供 OpenAI API 金鑰")
+                    return
+
             if transcription_service == "ElevenLabs" and not elevenlabs_api_key:
                 st.error("請提供 ElevenLabs API 金鑰")
                 return
-            
+
             try:
                 with st.spinner("處理中..."):
                     # 初始化變數
                     full_transcript = ""
-                    
-                    # 初始化 OpenAI 客戶端（如果需要）
-                    if transcription_service == "OpenAI 2025 New":
-                        openai_client = OpenAI(api_key=openai_api_key)
-                    
+                    srt_is_estimated = False
+
                     # 處理音檔來源
                     if has_converted_audio and use_converted:
                         # 使用來自 Step 1 的轉換音檔
                         audio_data = st.session_state["converted_audio_data"]
                         audio_name = st.session_state.get("converted_audio_name", "audio.mp3")
                         suffix = os.path.splitext(audio_name)[1]
-                        
+
                         with tempfile.NamedTemporaryFile(
                             delete=False,
                             suffix=suffix
                         ) as temp_file:
                             temp_file.write(audio_data)
                             temp_path = temp_file.name
-                        
+
                         st.info(f"📂 正在處理來自 Step 1 的音檔：{audio_name}")
                     else:
                         # 處理上傳的檔案
@@ -1747,225 +1688,100 @@ def main():
                         ) as temp_file:
                             temp_file.write(uploaded_file.getvalue())
                             temp_path = temp_file.name
-                    
+
+                    segment_dir = tempfile.mkdtemp(prefix="stt_segments_")
                     try:
-                        # 檢查音訊長度
-                        try:
-                            audio = AudioSegment.from_file(temp_path)
-                            duration_seconds = len(audio) / 1000
-                        except Exception as audio_error:
-                            # 如果無法使用 AudioSegment（通常是缺少 ffmpeg），直接處理整個檔案
-                            logger.warning(f"無法分析音訊長度（可能缺少 ffmpeg）: {audio_error}")
-                            st.warning("⚠️ 偵測到缺少 ffmpeg，將直接處理整個音訊檔案（可能較慢）")
-                            audio_segments = [temp_path]
-                            duration_seconds = 0  # 設為 0 以跳過分段邏輯
-                        
-                        if duration_seconds > 600:  # 如果音訊超過 10 分鐘
-                            st.info("音訊較長，將採用固定時間分段處理...")
-                            logger.info(
-                                "音訊檔案長度: %.2f 秒，開始固定時間分段處理",
-                                duration_seconds
-                            )
-                            
-                            # 設定分段參數
-                            MAX_SEGMENT_DURATION = 600  # 最大分段時長（秒）
-                            OVERLAP_DURATION = 30      # 重疊時長（秒）
-                            segments = []
-                            start_time = 0.0
-                            
-                            # 進行固定時間分段
-                            while start_time < duration_seconds:
-                                end_time = min(
-                                    start_time + MAX_SEGMENT_DURATION, 
-                                    duration_seconds
-                                )
-                                
-                                # 如果不是第一段，則從前一段結尾提前開始
-                                if start_time > 0:
-                                    segment_start = start_time - OVERLAP_DURATION
-                                else:
-                                    segment_start = start_time
-                                
-                                # 擷取音訊片段
-                                segment = audio[
-                                    int(segment_start * 1000):int(end_time * 1000)
-                                ]
-                                segment_path = f"{temp_path}_segment_{len(segments)}.mp3"
-                                segment.export(segment_path, format="mp3")
-                                logger.info(
-                                    "儲存分段 %d，時間範圍：%.2f - %.2f 秒",
-                                    len(segments) + 1,
-                                    segment_start,
-                                    end_time
-                                )
-                                segments.append(segment_path)
-                                
-                                # 更新開始時間
-                                start_time = end_time
-                            
-                            audio_segments = segments
-                            logger.info(
-                                "完成分段處理，共 %d 個分段",
-                                len(segments)
-                            )
+                        # Gemini 直接串流上傳檔案。OpenAI 的分段依序銜接，避免重複轉錄。
+                        if hosted_model:
+                            chunk_seconds, overlap_seconds = stt_ui.chunk_settings(hosted_model)
                         else:
-                            audio_segments = [temp_path]
-                            logger.info("音訊長度適中，不需分段處理")
-                        
+                            chunk_seconds = stt_ui.OPENAI_CHUNK_SECONDS
+                            overlap_seconds = stt_ui.OPENAI_OVERLAP_SECONDS
+
+                        if chunk_seconds:
+                            audio_spans = stt_ui.split_audio(
+                                temp_path, segment_dir, chunk_seconds, overlap_seconds
+                            )
+                            if audio_spans[0][2] is None:
+                                # 讀不了音檔（通常是缺少 ffmpeg），直接處理整個檔案
+                                logger.warning("無法分析音訊長度（可能缺少 ffmpeg）")
+                                st.warning("⚠️ 偵測到缺少 ffmpeg，將直接處理整個音訊檔案（可能較慢）")
+                            elif len(audio_spans) > 1:
+                                st.info("音訊較長，將採用固定時間分段處理...")
+                        else:
+                            audio_spans = [(temp_path, 0.0, None)]
+                        logger.info("共 %d 個分段", len(audio_spans))
+
                         progress_bar = st.progress(0)
-                        segment_results = []
-                        
-                        for i, segment_path in enumerate(audio_segments):
-                            if transcription_service == "Whisper":
-                                result = transcribe_audio_whisper(
-                                    segment_path,
-                                    model_name=whisper_model,
-                                    language=language_code,
-                                    initial_prompt=st.session_state["transcription_prompt"]
-                                )
-                            elif transcription_service == "ElevenLabs":
-                                result = transcribe_audio_elevenlabs(
-                                    api_key=elevenlabs_api_key,
-                                    file_path=segment_path,
-                                    language_code="zho",  # 指定中文
-                                    diarize=False  # 取消啟用說話者辨識
-                                )
-                            elif transcription_service == "OpenAI 2025 New":
-                                MAX_RETRIES = 3
-                                retry_count = 0
-                                failed = True
-                                while retry_count < MAX_RETRIES:
-                                    try:
-                                        with open(segment_path, "rb") as audio_file:
-                                            # GPT-4o 模型只支援 text 和 json 格式
-                                            # 根據官方文件，gpt-transcribe 只支援 json 和 text
-                                            selected_format = st.session_state.get("output_format", "純文字")
-                                            if selected_format == "SRT (含時間戳)":
-                                                api_format = "json"  # 使用 json 嘗試獲取時間信息
-                                            else:
-                                                api_format = "text"
-                                            
-                                            # 添加詳細的調試信息
-                                            logger.info(f"準備轉錄分段 {i+1}/{len(audio_segments)}")
-                                            logger.info(f"使用模型: {st.session_state['openai_model']}")
-                                            logger.info(f"API 格式: {api_format}")
-                                            logger.info(f"語言代碼: {language_code}")
-                                            
-                                            response = (
-                                                openai_client.audio
-                                                .transcriptions
-                                                .create(
-                                                    model=st.session_state["openai_model"],
-                                                    file=audio_file,
-                                                    language=language_code,
-                                                    response_format=api_format,
-                                                    prompt=st.session_state["transcription_prompt"],
-                                                )
-                                            )
-                                            # 成功則添加結果
-                                            if api_format == "json":
-                                                # JSON 格式，儲存完整回應以供後續處理
-                                                segment_results.append(response)
-                                                logger.info(f"JSON 回應長度: {len(str(response))}")
-                                            else:
-                                                # TEXT 格式，使用 .text 屬性
-                                                text_result = response.text if hasattr(response, 'text') else str(response)
-                                                segment_results.append(text_result)
-                                                logger.info(f"文字結果長度: {len(text_result)}")
-                                                logger.info(f"文字結果預覽: {text_result[:100]}...")
-                                            logger.info(
-                                                "成功轉錄分段 %d/%d",
-                                                i + 1,
-                                                len(audio_segments)
-                                            )
-                                            failed = False
-                                            break
-                                    except Exception as e:
-                                        retry_count += 1
-                                        error_msg = str(e)
-                                        logger.error(f"OpenAI API 錯誤詳細信息: {error_msg}")
-                                        if retry_count < MAX_RETRIES:
-                                            logger.warning(
-                                                "處理分段 %d 失敗 (重試 %d/%d)：%s",
-                                                i + 1,
-                                                retry_count,
-                                                MAX_RETRIES,
-                                                error_msg
-                                            )
-                                            time.sleep(3)
-                                        else:
-                                            logger.error(
-                                                "處理分段 %d 最終失敗：%s",
-                                                i + 1,
-                                                error_msg
-                                            )
-                                            # 顯示錯誤給用戶
-                                            st.error(f"OpenAI API 錯誤: {error_msg}")
-                                if failed:
-                                    # 若全部嘗試都失敗，附加空字串，確保完整排序
-                                    segment_results.append("")
-                            
-                            # 更新進度
-                            progress = (i + 1) / len(audio_segments)
-                            progress_bar.progress(progress)
-                            
-                            # 清理臨時檔案
-                            try:
-                                if segment_path != temp_path:
-                                    os.remove(segment_path)
-                                    logger.info(
-                                        "已清理臨時檔案：%s",
-                                        segment_path
-                                    )
-                            except Exception as e:
-                                logger.error(
-                                    "清理臨時檔案失敗：%s",
-                                    str(e)
-                                )
-                        
-                        # 增加調試日誌
-                        logger.info(f"共處理 {len(segment_results)} 個分段結果")
-                        
-                        # 合併結果
-                        # 根據輸出格式處理結果
                         selected_format = st.session_state.get("output_format", "純文字")
-                        
-                        if selected_format == "SRT (含時間戳)":
-                            # 使用 JSON 回應生成 SRT
-                            full_transcript = generate_srt_from_json(
-                                segment_results,
-                                segment_duration=600,
-                                overlap_duration=30
+
+                        if hosted_model:
+                            logger.info(
+                                "使用模型: %s，輸出格式: %s，語言代碼: %s",
+                                hosted_model, selected_format, language_code
                             )
-                        elif selected_format == "Markdown":
-                            # 從結果中提取文字內容
-                            text_parts = []
-                            for result in segment_results:
-                                if hasattr(result, 'text'):
-                                    text_parts.append(result.text)
-                                else:
-                                    text_parts.append(str(result))
-                            raw_text = " ".join(text_parts)
-                            full_transcript = f"# 語音轉錄結果\n\n{raw_text}\n"
+
+                            def _on_segment_error(index, exc):
+                                logger.error("處理分段 %d 失敗：%s", index + 1, exc)
+                                st.error(f"分段 {index + 1} 轉錄失敗：{exc}")
+
+                            full_transcript, srt_is_estimated = stt_ui.transcribe_spans(
+                                audio_spans,
+                                model=hosted_model,
+                                output_format=UI_OUTPUT_FORMATS.get(selected_format, "text"),
+                                language=language_code,
+                                api_key=hosted_api_key,
+                                keywords=st.session_state["transcription_prompt"],
+                                on_progress=lambda done, total: progress_bar.progress(done / total),
+                                on_error=_on_segment_error,
+                            )
                         else:
-                            # 純文字格式，從結果中提取文字內容
                             text_parts = []
-                            for result in segment_results:
-                                if hasattr(result, 'text'):
-                                    text_parts.append(result.text)
+                            for i, (segment_path, _start, _end) in enumerate(audio_spans):
+                                if transcription_service == "Whisper":
+                                    result = transcribe_audio_whisper(
+                                        segment_path,
+                                        model_name=whisper_model,
+                                        language=language_code,
+                                        initial_prompt=st.session_state["transcription_prompt"]
+                                    )
+                                else:  # ElevenLabs
+                                    result = transcribe_audio_elevenlabs(
+                                        api_key=elevenlabs_api_key,
+                                        file_path=segment_path,
+                                        language_code="zho",  # 指定中文
+                                        diarize=False  # 取消啟用說話者辨識
+                                    )
+                                # 兩者回傳 dict（含 text）或 None
+                                if isinstance(result, dict):
+                                    segment_text = result.get("text") or ""
                                 else:
-                                    text_parts.append(str(result))
+                                    segment_text = getattr(result, "text", "") or ""
+                                if segment_text.strip():
+                                    text_parts.append(segment_text.strip())
+                                else:
+                                    st.error(f"分段 {i + 1} 轉錄失敗")
+                                progress_bar.progress((i + 1) / len(audio_spans))
                             full_transcript = " ".join(text_parts)
-                        
+
                         # 添加調試日誌
                         logger.info(f"轉錄結果長度: {len(full_transcript) if full_transcript else 0}")
                         logger.info("完成所有分段的轉錄與合併")
-                    
+
                     except Exception as e:
                         st.error(f"處理失敗：{str(e)}")
                         logger.error(f"處理失敗：{str(e)}")
                         full_transcript = ""  # 確保異常時重置變數
-                    
+                    finally:
+                        # 清理臨時檔案
+                        shutil.rmtree(segment_dir, ignore_errors=True)
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+
+                    st.session_state["srt_is_estimated"] = srt_is_estimated
+
                     # 處理轉錄結果
                     if full_transcript and full_transcript.strip():
                         st.session_state.transcribed_text = full_transcript

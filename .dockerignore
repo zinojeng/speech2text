@@ -8,6 +8,9 @@ __pycache__/
 env/
 .env
 .git/
+.claude/worktrees/
+.research-runs/
+.metadata_cache/
 .gitignore
 README.md
 *.md

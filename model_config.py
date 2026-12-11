@@ -25,7 +25,7 @@ Gemini  : https://ai.google.dev/gemini-api/docs/models
 - gemini-2.0-flash-exp 已經停用（shut down），舊程式碼裡若還留著會直接失敗。
 - Gemini 3.x 系列不接受 temperature / top_p / top_k，送了會回 400。
   舊的 GenerationConfig(temperature=...) 呼叫要拿掉這些參數。
-- 轉錄模型（gpt-transcribe、gemini-3.5-transcribe）不能拿來做
+- 轉錄模型（gpt-transcribe、gemini-transcribe-1）不能拿來做
   文字生成；翻譯/摘要請用下面的文字模型。
 """
 
@@ -38,10 +38,16 @@ from __future__ import annotations
 # 官方已標示為「現有整合可續用，但不建議新專案採用」。
 OPENAI_TRANSCRIBE = "gpt-transcribe"
 
-# 唯一同時提供講者標記與詞級時間戳的後端。需要真實時間戳一律用它，
+# 唯一提供真實詞級時間戳（與講者標記）的後端。需要真實時間戳一律用它，
 # 專案已不再提供 whisper-1（中文品質太差）。
-GEMINI_TRANSCRIBE = "gemini-3.5-transcribe"
+# 2026-12-10 發佈，官方定位為 gemini-3.5-transcribe 的直接升級：單一請求
+# 最長 8 小時（開講者標記時 15 分鐘），自訂詞彙 1,000 筆且可與時間戳並用。
+# https://aistudio.google.com/docs/transcribe?generate-content=true
+GEMINI_TRANSCRIBE = "gemini-transcribe-1"
 TIMESTAMP_TRANSCRIBE = GEMINI_TRANSCRIBE
+
+# transcription.transcribe_file 接受的模型（舊名稱會先經 upgrade_legacy_model）
+TRANSCRIBE_MODELS = (OPENAI_TRANSCRIBE, GEMINI_TRANSCRIBE)
 
 # ==========================================================================
 # 長文生成：講者筆記、摘要、合併筆記
@@ -104,7 +110,8 @@ MODEL_PRICING = {
 # 轉錄模型以「每分鐘音訊」計價
 TRANSCRIBE_PRICING_PER_MINUTE = {
     "gpt-transcribe": 0.0045,
-    "gemini-3.5-transcribe": 0.005,  # 音訊 0.003 + 文字 0.002
+    # 音訊輸入 $1.25/1M tokens（約 0.0019/分）+ 文字輸出 $7.50/1M（約 0.0013/分）
+    "gemini-transcribe-1": 0.0032,
 }
 
 
@@ -138,8 +145,13 @@ LEGACY_MODEL_ALIASES = {
     "gemini-3-pro-preview": GEMINI_REASONING,
     "gemini-3-flash-preview": GEMINI_NOTES,
     # 轉錄
+    # OpenAI 已公告 2027-02-26 停用 whisper-1 與 gpt-4o-*-transcribe
     "gpt-4o-transcribe": OPENAI_TRANSCRIBE,
     "gpt-4o-mini-transcribe": OPENAI_TRANSCRIBE,
+    "gpt-4o-mini-transcribe-2025-12-15": OPENAI_TRANSCRIBE,
+    # gpt-4o-transcribe-diarize 刻意不列：gpt-transcribe 沒有講者標記，
+    # 靜靜換過去會讓人以為有。
+    "gemini-3.5-transcribe": GEMINI_TRANSCRIBE,
 }
 
 
@@ -152,6 +164,25 @@ def upgrade_legacy_model(model: str | None, allow_legacy: bool = False) -> str |
     if not model or allow_legacy:
         return model
     return LEGACY_MODEL_ALIASES.get(model, model)
+
+
+def transcription_provider(model: str | None) -> str | None:
+    """轉錄模型屬於哪一家："openai"、"gemini"，不是轉錄模型則回 None。
+
+    接受舊名稱與 `models/` 前綴。決定要用哪一把 API 金鑰時用這個，
+    不要用 is_openai_model（它把所有非 Gemini 的字串都當成 OpenAI）。
+    """
+    if not model:
+        return None
+    name = str(model).strip()
+    if name.startswith("models/"):
+        name = name[len("models/"):]
+    name = upgrade_legacy_model(name)
+    if name == OPENAI_TRANSCRIBE:
+        return "openai"
+    if name == GEMINI_TRANSCRIBE:
+        return "gemini"
+    return None
 
 
 def is_openai_model(model: str | None) -> bool:
@@ -175,10 +206,12 @@ __all__ = [
     "OPENAI_NOTES",
     "OPENAI_REASONING",
     "TIMESTAMP_TRANSCRIBE",
+    "TRANSCRIBE_MODELS",
     "OPENAI_TRANSCRIBE",
     "OPENAI_TRANSLATION",
     "OPENAI_VISION",
     "OPENAI_VISION_HQ",
     "is_openai_model",
+    "transcription_provider",
     "upgrade_legacy_model",
 ]
